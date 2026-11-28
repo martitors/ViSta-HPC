@@ -1,114 +1,86 @@
-// ms_ops.cpp — versione corretta
+// =============================================================================
+// ms_ops.cpp — compute kernel of ViSta (Python module "ms_ops")
+// =============================================================================
 //
-// Pipeline logica in full_pipeline:
-//   1. Cast vis_in complex64 -> complex128 (precisione piena)           [FIX A]
-//   2. Scala UVW * 1/(1+z)  (restframe)
-//   3. Ruota UVW verso nuovo phase center
-//   4. Phase-shift visibilita' usando freq_old_rf e UVW rest-frame
-//   5. Rebinning overlap-weighted su griglia freq_new,
-//      larghezza canale per-canale (non mediana globale)                [FIX B]
+// For every row of a chunk of visibilities:
+//   1. rest-frame UVW:   u_rf = u_obs / (1 + z)
+//   2. rotation of UVW towards the new phase centre
+//   3. phase shift:      V * exp(-2 pi i nu_rf (w_new - w_old) / c),
+//                        exact: w_new - w_old = u l + v m + w (n - 1),
+//                        computed in float64 (the input is complex64)
+//   4. rebinning onto the output grid, weighted by the channel overlap, with
+//      the per-channel input width (centred difference) as CASA mstransform
 //
-// weight_scale NON e' calcolato qui.
-// Calcolato in Python come R = df_new / (df_old_obs * (1+z)),
-// identico a vista.py / CASA mstransform.                               [FIX C]
+// full_pipeline()  OpenMP over the rows; the rebinning plan is built once per
+//                  call and the work buffers once per thread.  The GIL is
+//                  released, so the readers and the writers of the pipeline
+//                  keep working while the kernel runs.
 //
-// full_pipeline restituisce 3 valori: (vis_out, flag_out, uvw_out).
-//
-// GPU DISPATCH: se compilato con -DWITH_CUDA e ms_ops_cuda.cu linkato,
-// full_pipeline usa automaticamente la GPU se disponibile.
-// Fallback trasparente su CPU/OpenMP se la GPU non c'è.
-
+// The weight scale R = df_new / df_old_rf is applied in Python, not here.
+// =============================================================================
 
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
+
+#include <algorithm>
 #include <cmath>
 #include <complex>
+#include <cstdint>
 #include <stdexcept>
-#include <vector>
-#include <algorithm>
+#include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 #include <omp.h>
 
-// ---------------------------------------------------------------------------
-// GPU dispatch: dichiarazioni esterne da ms_ops_cuda.cu
-// Compilate solo se -DWITH_CUDA è passato a nvcc/g++
-// ---------------------------------------------------------------------------
-#ifdef WITH_CUDA
-extern "C" {
-    int  cuda_available();
-    void full_pipeline_cuda(
-        const float*   vis_in_h,
-        const uint8_t* flag_in_h,
-        const double*  uvw_in_h,
-        const double*  freq_old_h,
-        const double*  freq_new_h,
-        int nrow, int nchan_old, int nchan_new, int ncorr,
-        double z,
-        double ra_old, double dec_old,
-        double ra_new, double dec_new,
-        float*   vis_out_h,
-        uint8_t* flag_out_h,
-        double*  uvw_out_h,
-        const double* width_old_h       // input channel widths, or nullptr
-    );
-}
-static bool _gpu_available = (cuda_available() > 0);
-#else
-static bool _gpu_available = false;
-#endif
-
 namespace py = pybind11;
+
+// =============================================================================
+// CPU kernel
+// =============================================================================
+namespace vista {
 
 static constexpr double C_LIGHT = 299792458.0;
 static constexpr double TWO_PI  = 2.0 * M_PI;
 
-// ===========================================================================
-// Helper: df mediano
-// ===========================================================================
-// ---------------------------------------------------------------------------
-// Primary beam
-// ---------------------------------------------------------------------------
-// Gaussian primary beam with FWHM = 1.2 c / (nu D), as in the CASA-based
-// ViSta (martitors/vista, primary_beam_from_centers):
-//
-//     A = exp(-4 ln2 * (theta * nu * D / (1.2 c))^2)
-//
-// theta is the separation between the original phase centre and the stacking
-// position, nu the observed frequency, D the dish diameter.
-static double angular_separation(double ra1, double dec1, double ra2, double dec2)
+// Per-channel width of the input grid: centred difference, forward/backward
+// difference at the edges, always positive (as CASA mstransform).
+// When the real widths (CHAN_WIDTH) are given they are used instead: the
+// centred difference is wrong at the junction of two SPWs separated by a gap.
+inline void vista_df_old_k(const double* fo, int64_t nco,
+                           const double* fn, int64_t ncn,
+                           std::vector<double>& out,
+                           const double* width = nullptr)
 {
-    const double sd = std::sin(0.5 * (dec2 - dec1));
-    const double sr = std::sin(0.5 * (ra2 - ra1));
-    const double h  = sd * sd + std::cos(dec1) * std::cos(dec2) * sr * sr;
-    return 2.0 * std::asin(std::min(1.0, std::sqrt(h)));
+    if (width) {
+        out.assign(width, width + nco);
+        for (auto& v : out) v = std::abs(v);
+        return;
+    }
+    out.assign(static_cast<size_t>(nco), 1.0);
+    if (nco == 1) {
+        out[0] = (ncn > 1) ? (fn[1] - fn[0]) : 1.0;
+    } else {
+        out[0] = fo[1] - fo[0];
+        for (int64_t k = 1; k < nco - 1; ++k) out[k] = (fo[k+1] - fo[k-1]) * 0.5;
+        out[nco-1] = fo[nco-1] - fo[nco-2];
+    }
+    for (auto& v : out) v = std::abs(v);
 }
 
-double primary_beam_gain(double ra_old, double dec_old,
-                         double ra_new, double dec_new,
-                         double nu_obs, double dish_diameter)
-{
-    if (nu_obs <= 0.0 || dish_diameter <= 0.0) return 1.0;
-    const double theta = angular_separation(ra_old, dec_old, ra_new, dec_new);
-    const double x = theta * nu_obs * dish_diameter / (1.2 * C_LIGHT);
-    return std::exp(-4.0 * std::log(2.0) * x * x);
-}
 
-static double median_df(const double* freq, ssize_t n)
+inline double median_df(const double* freq, ptrdiff_t n)
 {
     if (n < 2) return 1.0;
     std::vector<double> diffs(n - 1);
-    for (ssize_t i = 0; i < n - 1; ++i)
+    for (ptrdiff_t i = 0; i < n - 1; ++i)
         diffs[i] = std::abs(freq[i+1] - freq[i]);
     std::nth_element(diffs.begin(), diffs.begin() + diffs.size()/2, diffs.end());
     return diffs[diffs.size()/2];
 }
 
-
-// ===========================================================================
-// Helper: matrici di rotazione per phase shift
-// ===========================================================================
-static void build_basis(double ra, double dec, double M[9])
+inline void build_basis(double ra, double dec, double M[9])
 {
     double sr = std::sin(ra),  cr = std::cos(ra);
     double sd = std::sin(dec), cd = std::cos(dec);
@@ -117,7 +89,7 @@ static void build_basis(double ra, double dec, double M[9])
     M[6] =  cr*cd; M[7] =  sr*cd; M[8] = sd;
 }
 
-static void mat_mul_BT(const double A[9], const double B[9], double R[9])
+inline void mat_mul_BT(const double A[9], const double B[9], double R[9])
 {
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j) {
@@ -127,714 +99,484 @@ static void mat_mul_BT(const double A[9], const double B[9], double R[9])
         }
 }
 
-
-// ===========================================================================
-// 1. BUILD REGRID PLAN
-// ===========================================================================
-std::tuple<
-    py::array_t<double>,
-    py::array_t<int32_t>,
-    py::array_t<double>,
-    py::array_t<int32_t>,
-    double
->
-build_regrid_plan(
-    py::array_t<double, py::array::c_style | py::array::forcecast> freq_old_arr,
-    double factor,
-    double start_hz
-)
+// All arrays are C-ordered: vin/fin [nrow, nchan_old, ncorr], uin [nrow, 3],
+// vout/fout [nrow, nchan_new, ncorr], uout [nrow, 3].
+inline void cpu_full_pipeline(
+    const std::complex<float>* vin, const bool* fin, const double* uin,
+    ptrdiff_t nrow, ptrdiff_t nchan_old, ptrdiff_t ncorr,
+    double z, const double* freq_old_rf,
+    double ra_old, double dec_old, double ra_new, double dec_new,
+    const double* freq_new, ptrdiff_t nchan_new,
+    std::complex<float>* vout, bool* fout, double* uout,
+    const double* width_old = nullptr)
 {
-    auto buf       = freq_old_arr.request();
-    const ssize_t nchan_old = buf.shape[0];
-    const double* fo = static_cast<const double*>(buf.ptr);
+    typedef ptrdiff_t ssize_t;
 
-    std::vector<double> diffs(nchan_old - 1);
-    for (ssize_t i = 0; i < nchan_old - 1; ++i)
-        diffs[i] = fo[i+1] - fo[i];
-    std::nth_element(diffs.begin(), diffs.begin() + diffs.size()/2, diffs.end());
-    double df_old = diffs[diffs.size()/2];
-    double df_new = df_old * factor;
+    // ---- per-channel width of the input grid (CHAN_WIDTH when given) ----
+    std::vector<double> df_old_k;
+    vista_df_old_k(freq_old_rf, nchan_old, freq_new, nchan_new, df_old_k, width_old);
+    const double df_new = median_df(freq_new, nchan_new);
 
-    double first_center = (start_hz > 0.0)
-        ? start_hz
-        : fo[0] - df_old / 2.0 + df_new / 2.0;
-
-    double upper_edge   = fo[nchan_old - 1] + df_old / 2.0;
-    double bw_available = upper_edge - (first_center - df_new / 2.0);
-    ssize_t nchan_new   = std::max((ssize_t)std::floor(bw_available / df_new), (ssize_t)1);
-
-    py::array_t<double>  freq_new_arr(nchan_new);
-    double* fn = freq_new_arr.mutable_data();
-    for (ssize_t j = 0; j < nchan_new; ++j)
-        fn[j] = first_center + j * df_new;
-
-    ssize_t nchan_int      = nchan_old;
-    double  widthFactorIdx = (double)nchan_int / (double)nchan_new;
-
-    std::vector<double> freq_int(nchan_int);
-    freq_int[0] = fn[0] - df_new / 2.0;
-    for (ssize_t i = 1; i < nchan_int; ++i) {
-        double w_i = df_new / widthFactorIdx;
-        freq_int[i] = freq_int[i-1] + w_i;
-    }
-
-    py::array_t<int32_t> chan_map_arr(nchan_int);
-    int32_t* cm = chan_map_arr.mutable_data();
-    for (ssize_t k = 0; k < nchan_int; ++k) {
-        double f = freq_int[k];
-        ssize_t j = (ssize_t)std::floor((f - (fn[0] - df_new / 2.0)) / df_new);
-        cm[k] = (j >= 0 && j < nchan_new) ? (int32_t)j : -1;
-    }
-
-    py::array_t<int32_t> indices_arr({nchan_int, (ssize_t)2});
-    py::array_t<double>  weights_arr(nchan_int);
-    int32_t* idx = indices_arr.mutable_data();
-    double*  wgt = weights_arr.mutable_data();
-
-    for (ssize_t k = 0; k < nchan_int; ++k) {
-        double f = freq_int[k];
-        ssize_t pos = (ssize_t)(std::lower_bound(fo, fo + nchan_old, f) - fo) - 1;
-        pos = std::max((ssize_t)0, std::min(pos, nchan_old - 2));
-
-        bool oob = (f < fo[0]) || (f > fo[nchan_old - 1]);
-        if (oob) {
-            idx[k*2+0] = -1; idx[k*2+1] = -1; wgt[k] = 0.0;
-        } else {
-            idx[k*2+0] = (int32_t)pos;
-            idx[k*2+1] = (int32_t)(pos + 1);
-            double span = fo[pos+1] - fo[pos];
-            wgt[k] = (span > 0.0) ? std::min(std::max((f - fo[pos]) / span, 0.0), 1.0) : 0.0;
-        }
-    }
-
-    return {freq_new_arr, indices_arr, weights_arr, chan_map_arr, df_new};
-}
-
-
-// ===========================================================================
-// 2. REGRID KERNEL (standalone, usato da regrid_kernel e regrid_and_shift)
-// ===========================================================================
-std::pair<py::array_t<std::complex<double>>, py::array_t<bool>>
-regrid_kernel(
-    py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> vis_in,
-    py::array_t<bool,                  py::array::c_style | py::array::forcecast> flag_in,
-    py::array_t<double,                py::array::c_style | py::array::forcecast> freq_old_arr,
-    py::array_t<double,                py::array::c_style | py::array::forcecast> freq_new_arr
-)
-{
-    auto vbuf   = vis_in.request();
-    auto fbuf_o = freq_old_arr.request();
-    auto fbuf_n = freq_new_arr.request();
-
-    const ssize_t nrow      = vbuf.shape[0];
-    const ssize_t nchan_old = vbuf.shape[1];
-    const ssize_t ncorr     = vbuf.shape[2];
-    const ssize_t nchan_new = fbuf_n.shape[0];
-
-    const double* fo = static_cast<const double*>(fbuf_o.ptr);
-    const double* fn = static_cast<const double*>(fbuf_n.ptr);
-
-    double df_old = median_df(fo, nchan_old);
-    double df_new = median_df(fn, nchan_new);
-
-    py::array_t<std::complex<double>> vis_out({nrow, nchan_new, ncorr});
-    py::array_t<bool>                  flag_out({nrow, nchan_new, ncorr});
-
-    auto vout = vis_out.mutable_unchecked<3>();
-    auto fout = flag_out.mutable_unchecked<3>();
-    auto vin  = vis_in.unchecked<3>();
-    auto fin  = flag_in.unchecked<3>();
-
-    std::vector<std::complex<double>> accum(nchan_new);
-    std::vector<double>               out_wgt(nchan_new);
-
-    for (ssize_t i = 0; i < nrow; ++i) {
-        for (ssize_t c = 0; c < ncorr; ++c) {
-            std::fill(accum.begin(),   accum.end(),   std::complex<double>(0.0, 0.0));
-            std::fill(out_wgt.begin(), out_wgt.end(), 0.0);
-
-            for (ssize_t k = 0; k < nchan_old; ++k) {
-                if ((bool)fin(i, k, c)) continue;
-                double lo_in = fo[k] - df_old * 0.5;
-                double hi_in = fo[k] + df_old * 0.5;
-                ssize_t j0 = std::max((ssize_t)0,
-                    (ssize_t)std::floor((lo_in - (fn[0] + df_new * 0.5)) / df_new));
-                ssize_t j1 = std::min(nchan_new - 1,
-                    (ssize_t)std::floor((hi_in - (fn[0] - df_new * 0.5)) / df_new));
-                for (ssize_t j = j0; j <= j1; ++j) {
-                    double lo_out = fn[j] - df_new * 0.5;
-                    double hi_out = fn[j] + df_new * 0.5;
-                    double overlap = std::max(0.0,
-                        std::min(hi_in, hi_out) - std::max(lo_in, lo_out));
-                    double w = overlap / df_old;
-                    if (w <= 0.0) continue;
-                    accum[j]   += vin(i, k, c) * w;
-                    out_wgt[j] += w;
-                }
-            }
-            for (ssize_t j = 0; j < nchan_new; ++j) {
-                if (out_wgt[j] > 0.0) {
-                    vout(i, j, c) = accum[j] / out_wgt[j];
-                    fout(i, j, c) = false;
-                } else {
-                    vout(i, j, c) = {0.0, 0.0};
-                    fout(i, j, c) = true;
-                }
-            }
-        }
-    }
-    return {vis_out, flag_out};
-}
-
-
-// ===========================================================================
-// 3. PHASE SHIFT
-// ===========================================================================
-std::pair<py::array_t<std::complex<double>>, py::array_t<double>>
-phase_shift(
-    py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> vis_in,
-    py::array_t<double,                py::array::c_style | py::array::forcecast> uvw_in,
-    py::array_t<double,                py::array::c_style | py::array::forcecast> freq_arr,
-    double ra_old, double dec_old, double ra_new, double dec_new
-)
-{
-    auto vbuf = vis_in.request();
-    auto fbuf = freq_arr.request();
-
-    const ssize_t nrow  = vbuf.shape[0];
-    const ssize_t nchan = vbuf.shape[1];
-    const ssize_t ncorr = vbuf.shape[2];
-    const double* freq  = static_cast<const double*>(fbuf.ptr);
-
-    bool equispaced = true;
-    double df = 0.0;
-    if (nchan > 1) {
-        df = freq[1] - freq[0];
-        for (ssize_t j = 2; j < nchan; ++j)
-            if (std::abs((freq[j] - freq[j-1]) - df) > df * 1e-6) { equispaced = false; break; }
-    }
-
-    double basis_old[9], basis_new[9], Rot[9];
-    build_basis(ra_old, dec_old, basis_old);
-    build_basis(ra_new, dec_new, basis_new);
-    mat_mul_BT(basis_new, basis_old, Rot);
-
-    py::array_t<std::complex<double>> vis_out({nrow, nchan, ncorr});
-    py::array_t<double>                uvw_out({nrow, (ssize_t)3});
-
-    auto vout = vis_out.mutable_unchecked<3>();
-    auto uout = uvw_out.mutable_unchecked<2>();
-    auto vin  = vis_in.unchecked<3>();
-    auto uin  = uvw_in.unchecked<2>();
-
-    for (ssize_t i = 0; i < nrow; ++i) {
-        double u = uin(i,0), v = uin(i,1), w = uin(i,2);
-        uout(i,0) = Rot[0]*u + Rot[1]*v + Rot[2]*w;
-        uout(i,1) = Rot[3]*u + Rot[4]*v + Rot[5]*w;
-        uout(i,2) = Rot[6]*u + Rot[7]*v + Rot[8]*w;
-        // exact delay difference between the old and the new phase centre:
-        //   u l + v m + w (n - 1) = w_new - w_old
-        // (l, m, n = direction cosines of the new centre in the old frame;
-        //  the former small-angle dl, dm gave an error ~ offset^2 tan(dec))
-        double proj = uout(i,2) - w;
-        if (equispaced && nchan > 1) {
-            double phi0 = -TWO_PI * proj * freq[0] / C_LIGHT;
-            double dphi = -TWO_PI * proj * df      / C_LIGHT;
-            std::complex<double> ph   = std::polar(1.0, phi0);
-            std::complex<double> step = std::polar(1.0, dphi);
-            for (ssize_t j = 0; j < nchan; ++j) {
-                if (j % 64 == 0) ph = std::polar(1.0, phi0 + j * dphi);
-                for (ssize_t c = 0; c < ncorr; ++c) vout(i, j, c) = vin(i, j, c) * ph;
-                ph *= step;
-            }
-        } else {
-            for (ssize_t j = 0; j < nchan; ++j) {
-                double phi = -TWO_PI * proj * freq[j] / C_LIGHT;
-                std::complex<double> ph = std::polar(1.0, phi);
-                for (ssize_t c = 0; c < ncorr; ++c) vout(i, j, c) = vin(i, j, c) * ph;
-            }
-        }
-    }
-    return {vis_out, uvw_out};
-}
-
-
-// ===========================================================================
-// 4. REGRID_AND_SHIFT
-// ===========================================================================
-std::tuple<
-    py::array_t<std::complex<float>>,
-    py::array_t<bool>,
-    py::array_t<double>
->
-regrid_and_shift(
-    py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> vis_in,
-    py::array_t<bool,                  py::array::c_style | py::array::forcecast> flag_in,
-    py::array_t<double,                py::array::c_style | py::array::forcecast> uvw_in,
-    py::array_t<double,                py::array::c_style | py::array::forcecast> freq_old_arr,
-    py::array_t<double,                py::array::c_style | py::array::forcecast> freq_new_arr,
-    double ra_old, double dec_old, double ra_new, double dec_new
-)
-{
-    auto vbuf   = vis_in.request();
-    auto fbuf_o = freq_old_arr.request();
-    auto fbuf_n = freq_new_arr.request();
-
-    const ssize_t nrow      = vbuf.shape[0];
-    const ssize_t nchan_old = vbuf.shape[1];
-    const ssize_t ncorr     = vbuf.shape[2];
-    const ssize_t nchan_new = fbuf_n.shape[0];
-
-    const double* fo = static_cast<const double*>(fbuf_o.ptr);
-    const double* fn = static_cast<const double*>(fbuf_n.ptr);
-
-    double df_old = median_df(fo, nchan_old);
-    double df_new = median_df(fn, nchan_new);
-
-    bool equispaced = (nchan_new > 1);
-    for (ssize_t j = 2; j < nchan_new && equispaced; ++j)
-        if (std::abs((fn[j]-fn[j-1])-(fn[1]-fn[0])) > (fn[1]-fn[0])*1e-6) equispaced = false;
-
-    double basis_old[9], basis_new[9], Rot[9];
-    build_basis(ra_old, dec_old, basis_old);
-    build_basis(ra_new, dec_new, basis_new);
-    mat_mul_BT(basis_new, basis_old, Rot);
-
-    py::array_t<std::complex<float>> vis_out({nrow,nchan_new,ncorr});
-    py::array_t<bool>                  flag_out({nrow,nchan_new,ncorr});
-    py::array_t<double>                uvw_out({nrow,(ssize_t)3});
-
-    auto vout=vis_out.mutable_unchecked<3>(); auto fout=flag_out.mutable_unchecked<3>();
-    auto uout=uvw_out.mutable_unchecked<2>();
-    auto vin=vis_in.unchecked<3>(); auto fin=flag_in.unchecked<3>(); auto uin=uvw_in.unchecked<2>();
-
-    std::vector<std::complex<double>> accum(nchan_new), vis_rg(nchan_new*ncorr);
-    std::vector<double> out_wgt(nchan_new);
-    std::vector<uint8_t> flg_rg(nchan_new*ncorr);
-
-    for (ssize_t i = 0; i < nrow; ++i) {
-        for (ssize_t c = 0; c < ncorr; ++c) {
-            std::fill(accum.begin(),accum.end(),std::complex<double>(0.0,0.0));
-            std::fill(out_wgt.begin(),out_wgt.end(),0.0);
-            for (ssize_t k = 0; k < nchan_old; ++k) {
-                if ((bool)fin(i,k,c)) continue;
-                double lo_in=fo[k]-df_old*0.5, hi_in=fo[k]+df_old*0.5;
-                ssize_t j0=std::max((ssize_t)0,(ssize_t)std::floor((lo_in-(fn[0]+df_new*0.5))/df_new));
-                ssize_t j1=std::min(nchan_new-1,(ssize_t)std::floor((hi_in-(fn[0]-df_new*0.5))/df_new));
-                for (ssize_t j=j0;j<=j1;++j) {
-                    double ov=std::max(0.0,std::min(fo[k]+df_old*0.5,fn[j]+df_new*0.5)
-                                         -std::max(fo[k]-df_old*0.5,fn[j]-df_new*0.5));
-                    double w=ov/df_old; if(w<=0.0) continue;
-                    accum[j]+=vin(i,k,c)*w; out_wgt[j]+=w;
-                }
-            }
-            for (ssize_t j=0;j<nchan_new;++j) {
-                if(out_wgt[j]>0.0){vis_rg[j*ncorr+c]=accum[j]/out_wgt[j];flg_rg[j*ncorr+c]=0;}
-                else{vis_rg[j*ncorr+c]={0.0,0.0};flg_rg[j*ncorr+c]=1;}
-            }
-        }
-        double u=uin(i,0),v=uin(i,1),w=uin(i,2);
-        uout(i,0)=Rot[0]*u+Rot[1]*v+Rot[2]*w;
-        uout(i,1)=Rot[3]*u+Rot[4]*v+Rot[5]*w;
-        uout(i,2)=Rot[6]*u+Rot[7]*v+Rot[8]*w;
-        double proj=uout(i,2)-w;   // exact: w_new - w_old
-        double df_n=(nchan_new>1)?(fn[1]-fn[0]):0.0;
-        if (equispaced && nchan_new>1) {
-            double phi0=-TWO_PI*proj*fn[0]/C_LIGHT, dphi=-TWO_PI*proj*df_n/C_LIGHT;
-            std::complex<double> ph=std::polar(1.0,phi0), step=std::polar(1.0,dphi);
-            for (ssize_t j=0;j<nchan_new;++j) {
-                if(j%64==0) ph=std::polar(1.0,phi0+j*dphi);
-                for(ssize_t c=0;c<ncorr;++c){vout(i,j,c)=vis_rg[j*ncorr+c]*ph;fout(i,j,c)=(bool)flg_rg[j*ncorr+c];}
-                ph*=step;
-            }
-        } else {
-            for(ssize_t j=0;j<nchan_new;++j){
-                double phi=-TWO_PI*proj*fn[j]/C_LIGHT;
-                std::complex<double> ph=std::polar(1.0,phi);
-                for(ssize_t c=0;c<ncorr;++c){vout(i,j,c)=vis_rg[j*ncorr+c]*ph;fout(i,j,c)=(bool)flg_rg[j*ncorr+c];}
-            }
-        }
-    }
-    return {vis_out,flag_out,uvw_out};
-}
-
-
-// ===========================================================================
-// 5. RESTFRAME_UVW
-// ===========================================================================
-py::array_t<double>
-restframe_uvw(py::array_t<double,py::array::c_style|py::array::forcecast> uvw_in, double z)
-{
-    auto buf=uvw_in.request(); const ssize_t nrow=buf.shape[0]; const double inv=1.0/(1.0+z);
-    py::array_t<double> uvw_out({nrow,(ssize_t)3});
-    const double* src=static_cast<const double*>(buf.ptr); double* dst=uvw_out.mutable_data();
-    for(ssize_t i=0;i<nrow*3;++i) dst[i]=src[i]*inv;
-    return uvw_out;
-}
-
-
-// ===========================================================================
-// 6. SCALE_ARRAY
-// ===========================================================================
-py::array_t<double>
-scale_array(py::array_t<double,py::array::c_style|py::array::forcecast> arr_in, double factor)
-{
-    auto buf=arr_in.request(); py::array_t<double> arr_out(buf.shape);
-    const double* src=static_cast<const double*>(buf.ptr); double* dst=arr_out.mutable_data();
-    ssize_t N=1; for(auto s:buf.shape) N*=s;
-    for(ssize_t i=0;i<N;++i) dst[i]=src[i]*factor;
-    return arr_out;
-}
-
-
-// ===========================================================================
-// 7. RESTFRAME_AND_SHIFT
-// ===========================================================================
-std::pair<py::array_t<std::complex<double>>, py::array_t<double>>
-restframe_and_shift(
-    py::array_t<std::complex<double>,py::array::c_style|py::array::forcecast> vis_in,
-    py::array_t<double,py::array::c_style|py::array::forcecast> uvw_in,
-    py::array_t<double,py::array::c_style|py::array::forcecast> freq_arr,
-    double z, double ra_old, double dec_old, double ra_new, double dec_new
-)
-{
-    auto vbuf=vis_in.request(); auto fbuf=freq_arr.request();
-    const ssize_t nrow=vbuf.shape[0], nchan=vbuf.shape[1], ncorr=vbuf.shape[2];
-    const double* freq=static_cast<const double*>(fbuf.ptr);
-    const double inv_z=1.0/(1.0+z);
-    bool equispaced=true; double df=0.0;
-    if(nchan>1){df=freq[1]-freq[0]; for(ssize_t j=2;j<nchan;++j) if(std::abs((freq[j]-freq[j-1])-df)>df*1e-6){equispaced=false;break;}}
-    double basis_old[9],basis_new[9],Rot[9];
-    build_basis(ra_old,dec_old,basis_old); build_basis(ra_new,dec_new,basis_new); mat_mul_BT(basis_new,basis_old,Rot);
-    py::array_t<std::complex<double>> vis_out({nrow,nchan,ncorr});
-    py::array_t<double> uvw_out({nrow,(ssize_t)3});
-    auto vout=vis_out.mutable_unchecked<3>(); auto uout=uvw_out.mutable_unchecked<2>();
-    auto vin=vis_in.unchecked<3>(); auto uin=uvw_in.unchecked<2>();
-    for(ssize_t i=0;i<nrow;++i){
-        double u_rf=uin(i,0)*inv_z, v_rf=uin(i,1)*inv_z, w_rf=uin(i,2)*inv_z;
-        uout(i,0)=Rot[0]*u_rf+Rot[1]*v_rf+Rot[2]*w_rf;
-        uout(i,1)=Rot[3]*u_rf+Rot[4]*v_rf+Rot[5]*w_rf;
-        uout(i,2)=Rot[6]*u_rf+Rot[7]*v_rf+Rot[8]*w_rf;
-        double proj=uout(i,2)-w_rf;   // exact: w_new - w_old
-        if(equispaced&&nchan>1){
-            double phi0=-TWO_PI*proj*freq[0]/C_LIGHT, dphi=-TWO_PI*proj*df/C_LIGHT;
-            std::complex<double> ph=std::polar(1.0,phi0), step=std::polar(1.0,dphi);
-            for(ssize_t j=0;j<nchan;++j){if(j%64==0)ph=std::polar(1.0,phi0+j*dphi);for(ssize_t c=0;c<ncorr;++c)vout(i,j,c)=vin(i,j,c)*ph;ph*=step;}
-        } else {
-            for(ssize_t j=0;j<nchan;++j){double phi=-TWO_PI*proj*freq[j]/C_LIGHT;std::complex<double> ph=std::polar(1.0,phi);for(ssize_t c=0;c<ncorr;++c)vout(i,j,c)=vin(i,j,c)*ph;}
-        }
-    }
-    return {vis_out,uvw_out};
-}
-
-
-// ===========================================================================
-// 8. FULL_PIPELINE — VERSIONE CORRETTA
-//
-// Modifiche rispetto alla versione originale:
-//
-//  A) vis_in e' accettato come complex64 (come arriva da casacore getcolslice)
-//     ma viene convertito a complex128 subito, PRIMA del phase-shift.
-//     Evita perdita di precisione nella fase.
-//
-//  B) Il rebinning calcola df_old_k PER CANALE (non la mediana globale):
-//       df_old_k[k] = (freq_old_rf[k+1] - freq_old_rf[k-1]) / 2   (differenza centrata)
-//     con casi border per k=0 e k=nchan_old-1. Identico a CASA mstransform.
-//
-//  C) weight_scale NON viene piu' calcolato qui. Viene calcolato in Python
-//     come R = df_new / df_old_obs (larghezza canale letta dalla SPECTRAL_WINDOW
-//     table), identico a vista.py / CASA mstransform. Stabile, deterministico,
-//     indipendente dai flag e dai bordi della griglia.
-//
-//  D) interp_indices, interp_weights, chan_map sono RIMOSSI dalla firma.
-//     Erano passati ma ignorati — fonte di confusione.
-//
-// Output:
-//   vis_out   complex64   (nrow, nchan_new, ncorr)
-//   flag_out  bool        (nrow, nchan_new, ncorr)
-//   uvw_out   float64     (nrow, 3)
-// ===========================================================================
-std::tuple<
-    py::array_t<std::complex<float>>,
-    py::array_t<bool>,
-    py::array_t<double>
->
-full_pipeline(
-    py::array_t<std::complex<float>, py::array::c_style | py::array::forcecast> vis_in_f32,
-    py::array_t<bool,                py::array::c_style | py::array::forcecast> flag_in,
-    py::array_t<double,              py::array::c_style | py::array::forcecast> uvw_in,
-    double z,
-    py::array_t<double,              py::array::c_style | py::array::forcecast> freq_old_rf_arr,
-    double ra_old, double dec_old,
-    double ra_new, double dec_new,
-    py::array_t<double,              py::array::c_style | py::array::forcecast> freq_new_arr,
-    double vis_scale = 1.0,     // primary beam correction, 1/A (1 = none)
-    py::object width_old_rf = py::none()   // input channel widths (CHAN_WIDTH * (1+z))
-)
-{
-    // ------------------------------------------------------------------ dims
-    auto vbuf   = vis_in_f32.request();
-    auto fbuf_o = freq_old_rf_arr.request();
-    auto fbuf_n = freq_new_arr.request();
-
-    const ssize_t nrow      = vbuf.shape[0];
-    const ssize_t nchan_old = vbuf.shape[1];
-    const ssize_t ncorr     = vbuf.shape[2];
-    const ssize_t nchan_new = fbuf_n.shape[0];
-
-    const double* freq_old_rf = static_cast<const double*>(fbuf_o.ptr);
-    const double* freq_new    = static_cast<const double*>(fbuf_n.ptr);
-
-    // Channel widths from the SPECTRAL_WINDOW table, when given.  Without
-    // them the width is estimated from the neighbouring frequencies, which
-    // is wrong at the junction of two merged SPWs separated by a gap.
-    std::vector<double> width_in;
-    if (!width_old_rf.is_none()) {
-        auto w = py::cast<py::array_t<double, py::array::c_style | py::array::forcecast>>(width_old_rf);
-        if (w.size() != nchan_old)
-            throw std::invalid_argument("width_old_rf must have one value per input channel");
-        width_in.assign(w.data(), w.data() + nchan_old);
-    }
-    const double* width_ptr = width_in.empty() ? nullptr : width_in.data();
-
-    // ----------------------------------------------------------------
-    // GPU DISPATCH: se GPU disponibile, delega a full_pipeline_cuda e
-    // ritorna direttamente. Fallback trasparente su CPU/OpenMP sotto.
-    // ----------------------------------------------------------------
-#ifdef WITH_CUDA
-    if (_gpu_available) {
-        // Prepara output arrays
-        py::array_t<std::complex<float>> vis_out_gpu({nrow, nchan_new, ncorr});
-        py::array_t<bool>                flag_out_gpu({nrow, nchan_new, ncorr});
-        py::array_t<double>              uvw_out_gpu({nrow, (ssize_t)3});
-
-        full_pipeline_cuda(
-            reinterpret_cast<const float*>(vbuf.ptr),         // complex64 → float*
-            static_cast<const uint8_t*>(flag_in.request().ptr),
-            static_cast<const double*>(uvw_in.request().ptr),
-            freq_old_rf, freq_new,
-            (int)nrow, (int)nchan_old, (int)nchan_new, (int)ncorr,
-            z, ra_old, dec_old, ra_new, dec_new,
-            reinterpret_cast<float*>(vis_out_gpu.mutable_data()),
-            reinterpret_cast<uint8_t*>(flag_out_gpu.mutable_data()),
-            uvw_out_gpu.mutable_data(),
-            width_ptr
-        );
-        if (vis_scale != 1.0) {
-            std::complex<float>* v = vis_out_gpu.mutable_data();
-            const ssize_t n = nrow * nchan_new * ncorr;
-            const float g = static_cast<float>(vis_scale);
-            #pragma omp parallel for
-            for (ssize_t q = 0; q < n; ++q) v[q] *= g;
-        }
-        return {vis_out_gpu, flag_out_gpu, uvw_out_gpu};
-    }
-#endif
-
-    // ----------------------------------------------------------------
-    // FIX A: converti vis_in complex64 -> complex128 PRIMA di qualsiasi
-    //         operazione. Evita perdita di precisione nella fase.
-    // ----------------------------------------------------------------
-    const std::complex<float>* vin_f32_ptr =
-        static_cast<const std::complex<float>*>(vbuf.ptr);
-    // FIX A (ottimizzato): NESSUN buffer complex128 da ~1 GB e NESSUNA
-    // passata seriale di conversione. Il cast float->double avviene
-    // per-elemento dentro il loop OpenMP, dove il dato serve, senza
-    // alcuna perdita di precisione (si casta prima della moltiplicazione
-    // per la fase, identico a prima).
-
-    // ----------------------------------------------------------------
-    // FIX B: larghezza canale PER-CANALE invece della mediana globale.
-    // df_old_k[k] = larghezza del k-esimo canale input (differenza centrata).
-    // ----------------------------------------------------------------
-    std::vector<double> df_old_k(nchan_old);
-    if (nchan_old == 1) {
-        df_old_k[0] = (nchan_new > 1) ? (freq_new[1] - freq_new[0]) : 1.0;
-    } else {
-        df_old_k[0] = freq_old_rf[1] - freq_old_rf[0];
-        for (ssize_t k = 1; k < nchan_old - 1; ++k)
-            df_old_k[k] = (freq_old_rf[k+1] - freq_old_rf[k-1]) * 0.5;
-        df_old_k[nchan_old-1] = freq_old_rf[nchan_old-1] - freq_old_rf[nchan_old-2];
-    }
-    if (width_ptr)                       // widths given: use them as they are
-        for (ssize_t k = 0; k < nchan_old; ++k) df_old_k[k] = width_ptr[k];
-    // Assicura valori positivi (gestisce spw con freq decrescenti)
-    for (ssize_t k = 0; k < nchan_old; ++k)
-        df_old_k[k] = std::abs(df_old_k[k]);
-
-    double df_new = median_df(freq_new, nchan_new);
-
-    // ----------------------------------------------------------------
-    // Calcola equispacing griglia old (per ottimizzazione phase-shift)
-    // ----------------------------------------------------------------
+    // equally spaced input grid -> phase by recurrence
     bool eq_old = (nchan_old > 1);
-    double df_old_eq = (nchan_old > 1) ? (freq_old_rf[1] - freq_old_rf[0]) : 0.0;
+    const double df_old_eq = (nchan_old > 1) ? (freq_old_rf[1] - freq_old_rf[0]) : 0.0;
     for (ssize_t j = 2; j < nchan_old && eq_old; ++j)
         if (std::abs((freq_old_rf[j]-freq_old_rf[j-1])-df_old_eq) > std::abs(df_old_eq)*1e-6)
             eq_old = false;
 
-    // ----------------------------------------------------------------
-    // Matrici di rotazione e proiezione per phase-shift + UVW
-    // ----------------------------------------------------------------
     double basis_old[9], basis_new_m[9], Rot[9];
     build_basis(ra_old, dec_old, basis_old);
     build_basis(ra_new, dec_new, basis_new_m);
     mat_mul_BT(basis_new_m, basis_old, Rot);
     const double inv_z = 1.0 / (1.0 + z);
 
-    // ----------------------------------------------------------------
-    // Output
-    // ----------------------------------------------------------------
-    py::array_t<std::complex<float>> vis_out({nrow, nchan_new, ncorr});
-    py::array_t<bool>                flag_out({nrow, nchan_new, ncorr});
-    py::array_t<double>              uvw_out({nrow, (ssize_t)3});
+    // ---- rebinning plan, once per call ----
+    // For every input channel k: the list of (j, w) with w > 0, j increasing.
+    // Same formulas and same order as a per-row loop -> same bits.
+    std::vector<int64_t> plan_off(nchan_old + 1, 0);
+    std::vector<int64_t> plan_j;
+    std::vector<double>  plan_w;
+    plan_j.reserve(nchan_old * 3);
+    plan_w.reserve(nchan_old * 3);
+    for (ssize_t k = 0; k < nchan_old; ++k) {
+        const double dfo   = df_old_k[k];
+        const double lo_in = freq_old_rf[k] - dfo * 0.5;
+        const double hi_in = freq_old_rf[k] + dfo * 0.5;
+        const ssize_t j0 = std::max((ssize_t)0,
+            (ssize_t)std::floor((lo_in - (freq_new[0] + df_new * 0.5)) / df_new));
+        const ssize_t j1 = std::min(nchan_new - 1,
+            (ssize_t)std::floor((hi_in - (freq_new[0] - df_new * 0.5)) / df_new));
+        for (ssize_t j = j0; j <= j1; ++j) {
+            const double lo_out = freq_new[j] - df_new * 0.5;
+            const double hi_out = freq_new[j] + df_new * 0.5;
+            const double ov = std::max(0.0,
+                std::min(hi_in, hi_out) - std::max(lo_in, lo_out));
+            const double w = ov / dfo;
+            if (w <= 0.0) continue;
+            plan_j.push_back(j);
+            plan_w.push_back(w);
+        }
+        plan_off[k + 1] = (int64_t)plan_j.size();
+    }
+    const int64_t* pj  = plan_j.data();
+    const double*  pw  = plan_w.data();
+    const int64_t* off = plan_off.data();
 
-    auto vout = vis_out.mutable_unchecked<3>();
-    auto fout = flag_out.mutable_unchecked<3>();
-    auto uout = uvw_out.mutable_unchecked<2>();
-    auto fin  = flag_in.unchecked<3>();
-    auto uin  = uvw_in.unchecked<2>();
-
-    // OpenMP: ogni riga e' completamente indipendente.
-#pragma omp parallel for schedule(dynamic, 64) default(shared)
-    for (ssize_t i = 0; i < nrow; ++i) {
-        // Buffer privati per thread (stack, non heap allocation per riga piccola)
+    #pragma omp parallel
+    {
         std::vector<std::complex<double>> vis_shifted(nchan_old * ncorr);
         std::vector<std::complex<double>> accum(nchan_new);
         std::vector<double>               out_wgt(nchan_new);
 
-        // --- 1. Restframe UVW ---
-        double u_rf = uin(i,0) * inv_z;
-        double v_rf = uin(i,1) * inv_z;
-        double w_rf = uin(i,2) * inv_z;
+        #pragma omp for schedule(dynamic, 64)
+        for (ssize_t i = 0; i < nrow; ++i) {
+            // 1-2. rest-frame UVW and rotation
+            const double u_rf = uin[i*3+0] * inv_z;
+            const double v_rf = uin[i*3+1] * inv_z;
+            const double w_rf = uin[i*3+2] * inv_z;
+            uout[i*3+0] = Rot[0]*u_rf + Rot[1]*v_rf + Rot[2]*w_rf;
+            uout[i*3+1] = Rot[3]*u_rf + Rot[4]*v_rf + Rot[5]*w_rf;
+            uout[i*3+2] = Rot[6]*u_rf + Rot[7]*v_rf + Rot[8]*w_rf;
+            // exact delay difference between the old and the new phase centre:
+            //   u l + v m + w (n - 1) = w_new - w_old
+            // (l, m, n = direction cosines of the new centre in the old frame;
+            //  the former small-angle dl, dm gave an error ~ offset^2 tan(dec))
+            const double proj = uout[i*3+2] - w_rf;
 
-        // --- 2. Ruota UVW ---
-        uout(i,0) = Rot[0]*u_rf + Rot[1]*v_rf + Rot[2]*w_rf;
-        uout(i,1) = Rot[3]*u_rf + Rot[4]*v_rf + Rot[5]*w_rf;
-        uout(i,2) = Rot[6]*u_rf + Rot[7]*v_rf + Rot[8]*w_rf;
-        // exact delay difference between the old and the new phase centre:
-        //   u l + v m + w (n - 1) = w_new - w_old
-        // (l, m, n = direction cosines of the new centre in the old frame;
-        //  the former small-angle dl, dm gave an error ~ offset^2 tan(dec))
-        double proj = uout(i,2) - w_rf;
-
-        // --- 3. Phase shift su freq_old_rf (rest-frame) a precision float64 ---
-        // FIX A: cast float32->float64 inline (vedi sopra), niente buffer globale
-        if (eq_old && nchan_old > 1) {
-            double phi0 = -TWO_PI * proj * freq_old_rf[0] / C_LIGHT;
-            double dphi = -TWO_PI * proj * df_old_eq      / C_LIGHT;
-            std::complex<double> ph   = std::polar(1.0, phi0);
-            std::complex<double> step = std::polar(1.0, dphi);
-            for (ssize_t j = 0; j < nchan_old; ++j) {
-                if (j % 64 == 0) ph = std::polar(1.0, phi0 + j * dphi);
-                for (ssize_t c = 0; c < ncorr; ++c)
-                    vis_shifted[j*ncorr+c] = static_cast<std::complex<double>>(
-                        vin_f32_ptr[(i*nchan_old+j)*ncorr+c]) * ph;
-                ph *= step;
-            }
-        } else {
-            for (ssize_t j = 0; j < nchan_old; ++j) {
-                double phi = -TWO_PI * proj * freq_old_rf[j] / C_LIGHT;
-                std::complex<double> ph = std::polar(1.0, phi);
-                for (ssize_t c = 0; c < ncorr; ++c)
-                    vis_shifted[j*ncorr+c] = static_cast<std::complex<double>>(
-                        vin_f32_ptr[(i*nchan_old+j)*ncorr+c]) * ph;
-            }
-        }
-
-        // --- 4. Rebinning overlap con larghezza canale PER-CANALE ---
-        for (ssize_t c = 0; c < ncorr; ++c) {
-            std::fill(accum.begin(),   accum.end(),   std::complex<double>(0.0, 0.0));
-            std::fill(out_wgt.begin(), out_wgt.end(), 0.0);
-
-            for (ssize_t k = 0; k < nchan_old; ++k) {
-                if ((bool)fin(i, k, c)) continue;
-
-                // FIX B: usa df_old_k[k] per questo canale specifico
-                double dfo  = df_old_k[k];
-                double lo_in = freq_old_rf[k] - dfo * 0.5;
-                double hi_in = freq_old_rf[k] + dfo * 0.5;
-
-                ssize_t j0 = std::max((ssize_t)0,
-                    (ssize_t)std::floor((lo_in - (freq_new[0] + df_new * 0.5)) / df_new));
-                ssize_t j1 = std::min(nchan_new - 1,
-                    (ssize_t)std::floor((hi_in - (freq_new[0] - df_new * 0.5)) / df_new));
-
-                for (ssize_t j = j0; j <= j1; ++j) {
-                    double lo_out = freq_new[j] - df_new * 0.5;
-                    double hi_out = freq_new[j] + df_new * 0.5;
-                    double ov = std::max(0.0,
-                        std::min(hi_in, hi_out) - std::max(lo_in, lo_out));
-                    // FIX B: normalizza per df_old_k[k] (larghezza del canale sorgente)
-                    double w = ov / dfo;
-                    if (w <= 0.0) continue;
-                    accum[j]   += vis_shifted[k*ncorr+c] * w;
-                    out_wgt[j] += w;
+            // 3. phase shift in float64
+            const std::complex<float>* vrow = vin + (size_t)i * nchan_old * ncorr;
+            if (eq_old && nchan_old > 1) {
+                const double phi0 = -TWO_PI * proj * freq_old_rf[0] / C_LIGHT;
+                const double dphi = -TWO_PI * proj * df_old_eq      / C_LIGHT;
+                std::complex<double> ph   = std::polar(1.0, phi0);
+                const std::complex<double> step = std::polar(1.0, dphi);
+                for (ssize_t j = 0; j < nchan_old; ++j) {
+                    if (j % 64 == 0) ph = std::polar(1.0, phi0 + j * dphi);
+                    for (ssize_t c = 0; c < ncorr; ++c)
+                        vis_shifted[j*ncorr+c] =
+                            static_cast<std::complex<double>>(vrow[j*ncorr+c]) * ph;
+                    ph *= step;
+                }
+            } else {
+                for (ssize_t j = 0; j < nchan_old; ++j) {
+                    const double phi = -TWO_PI * proj * freq_old_rf[j] / C_LIGHT;
+                    const std::complex<double> ph = std::polar(1.0, phi);
+                    for (ssize_t c = 0; c < ncorr; ++c)
+                        vis_shifted[j*ncorr+c] =
+                            static_cast<std::complex<double>>(vrow[j*ncorr+c]) * ph;
                 }
             }
 
-            for (ssize_t j = 0; j < nchan_new; ++j) {
-                if (out_wgt[j] > 0.0) {
-                    vout(i, j, c) = static_cast<std::complex<float>>(accum[j] / out_wgt[j] * vis_scale);
-                    fout(i, j, c) = false;
-                } else {
-                    vout(i, j, c) = {0.0f, 0.0f};
-                    fout(i, j, c) = true;
+            // 4. overlap-weighted rebinning; output channels with no data are flagged
+            const bool* frow = fin + (size_t)i * nchan_old * ncorr;
+            std::complex<float>* vo = vout + (size_t)i * nchan_new * ncorr;
+            bool*                fo = fout + (size_t)i * nchan_new * ncorr;
+            for (ssize_t c = 0; c < ncorr; ++c) {
+                std::fill(accum.begin(),   accum.end(),   std::complex<double>(0.0, 0.0));
+                std::fill(out_wgt.begin(), out_wgt.end(), 0.0);
+                for (ssize_t k = 0; k < nchan_old; ++k) {
+                    if (frow[k*ncorr + c]) continue;
+                    const std::complex<double> vk = vis_shifted[k*ncorr+c];
+                    // a NaN / Inf sample is treated as flagged: it would
+                    // make the whole output channel NaN, still unflagged
+                    if (!std::isfinite(vk.real()) || !std::isfinite(vk.imag())) continue;
+                    for (int64_t p = off[k]; p < off[k+1]; ++p) {
+                        accum[pj[p]]   += vk * pw[p];
+                        out_wgt[pj[p]] += pw[p];
+                    }
+                }
+                for (ssize_t j = 0; j < nchan_new; ++j) {
+                    if (out_wgt[j] > 0.0) {
+                        vo[j*ncorr+c] = static_cast<std::complex<float>>(accum[j] / out_wgt[j]);
+                        fo[j*ncorr+c] = false;
+                    } else {
+                        vo[j*ncorr+c] = {0.0f, 0.0f};
+                        fo[j*ncorr+c] = true;
+                    }
                 }
             }
         }
     }
-
-    return {vis_out, flag_out, uvw_out};
 }
 
+}  // namespace vista
 
-// ===========================================================================
-// PYBIND11
-// ===========================================================================
+// =============================================================================
+// Python types
+// =============================================================================
+using VisArr  = py::array_t<std::complex<float>, py::array::c_style | py::array::forcecast>;
+using FlagArr = py::array_t<bool,                py::array::c_style | py::array::forcecast>;
+using DblArr  = py::array_t<double,              py::array::c_style | py::array::forcecast>;
+using VisOut  = py::array_t<std::complex<float>, py::array::c_style>;
+using FlagOut = py::array_t<bool,                py::array::c_style>;
+using DblOut  = py::array_t<double,              py::array::c_style>;
+using Result  = std::tuple<py::array_t<std::complex<float>>, py::array_t<bool>, py::array_t<double>>;
+
+// =============================================================================
+// full_pipeline: one chunk on the CPU
+// =============================================================================
+Result full_pipeline(VisArr vis, FlagArr flag, DblArr uvw, double z, DblArr freq_old_rf,
+                     double ra_old, double dec_old, double ra_new, double dec_new,
+                     DblArr freq_new, py::object width_old_rf)
+{
+    if (vis.ndim() != 3) throw std::invalid_argument("vis must be (nrow, nchan, ncorr)");
+    const ssize_t nrow = vis.shape(0), nco = vis.shape(1), ncr = vis.shape(2);
+    if (freq_old_rf.ndim() != 1 || freq_old_rf.shape(0) != nco)
+        throw std::invalid_argument("freq_old_rf must have vis.shape[1] elements");
+    if (freq_new.ndim() != 1 || freq_new.shape(0) < 1)
+        throw std::invalid_argument("freq_new is empty");
+    if (flag.ndim() != 3 || flag.shape(0) != nrow || flag.shape(1) != nco || flag.shape(2) != ncr)
+        throw std::invalid_argument("flag must have the shape of vis");
+    if (uvw.ndim() != 2 || uvw.shape(0) != nrow || uvw.shape(1) != 3)
+        throw std::invalid_argument("uvw must be (nrow, 3)");
+    const ssize_t ncn = freq_new.shape(0);
+    DblArr width;
+    const double* pw = nullptr;
+    if (!width_old_rf.is_none()) {
+        width = width_old_rf.cast<DblArr>();
+        if (width.ndim() != 1 || width.shape(0) != nco)
+            throw std::invalid_argument("width_old_rf must have vis.shape[1] elements");
+        pw = width.data();
+    }
+
+    py::array_t<std::complex<float>> vo({nrow, ncn, ncr});
+    py::array_t<bool>                fo({nrow, ncn, ncr});
+    py::array_t<double>              uo({nrow, (ssize_t)3});
+    const std::complex<float>* pv = vis.data();
+    const bool* pf = flag.data();
+    const double* pu = uvw.data();
+    const double* pfo = freq_old_rf.data();
+    const double* pfn = freq_new.data();
+    std::complex<float>* ov = vo.mutable_data();
+    bool* of = fo.mutable_data();
+    double* ou = uo.mutable_data();
+    {
+        py::gil_scoped_release nogil;
+        vista::cpu_full_pipeline(pv, pf, pu, nrow, nco, ncr, z, pfo,
+                                 ra_old, dec_old, ra_new, dec_new, pfn, ncn, ov, of, ou, pw);
+    }
+    return {vo, fo, uo};
+}
+
+// =============================================================================
+// Extraction kernels (vista.extract)
+// =============================================================================
+// Arrays in the row-first layout of python-casacore / dask-ms:
+//   data [nrow, nchan, ncorr], weight [nrow, ncorr] or [nrow, nchan, ncorr].
+
+// ---------------------------------------------------------------------------
+// continuum_subtract: per row and correlation, least-squares polynomial of
+// order 0 or 1 fitted to the finite values of the fit channels (real and
+// imaginary parts separately), evaluated on every channel.  With a flag
+// array (same shape as data), the flagged samples are left out of the fit:
+// in a stack they are the channels an entry does not cover, whose value 0
+// would pull the continuum towards zero.
+// Returns (model, data - model).  Rows with fewer valid fit values than
+// order + 1 get a zero model (data unchanged), as np.polyfit would refuse.
+// ---------------------------------------------------------------------------
+std::tuple<py::array_t<std::complex<float>>, py::array_t<std::complex<float>>>
+continuum_subtract(VisArr data, py::array_t<bool, py::array::c_style | py::array::forcecast> fit_mask,
+                   DblArr x, int order, py::object flag_obj)
+{
+    if (data.ndim() != 3) throw std::invalid_argument("data must be (nrow, nchan, ncorr)");
+    if (order != 0 && order != 1) throw std::invalid_argument("order must be 0 or 1");
+    const ssize_t nrow = data.shape(0), nchan = data.shape(1), ncorr = data.shape(2);
+    if (fit_mask.ndim() != 1 || fit_mask.shape(0) != nchan || x.ndim() != 1 || x.shape(0) != nchan)
+        throw std::invalid_argument("fit_mask and x must have nchan elements");
+    FlagArr flag;
+    const bool* fl = nullptr;
+    if (!flag_obj.is_none()) {
+        flag = flag_obj.cast<FlagArr>();
+        if (flag.ndim() != 3 || flag.shape(0) != nrow || flag.shape(1) != nchan || flag.shape(2) != ncorr)
+            throw std::invalid_argument("flag must have the shape of data");
+        fl = flag.data();
+    }
+
+    py::array_t<std::complex<float>> model({nrow, nchan, ncorr});
+    py::array_t<std::complex<float>> line({nrow, nchan, ncorr});
+    const std::complex<float>* d = data.data();
+    const bool* fm = fit_mask.data();
+    const double* xx = x.data();
+    std::complex<float>* mo = model.mutable_data();
+    std::complex<float>* li = line.mutable_data();
+
+    std::vector<ssize_t> fit_idx;
+    for (ssize_t k = 0; k < nchan; ++k) if (fm[k]) fit_idx.push_back(k);
+    const ssize_t nfit = (ssize_t)fit_idx.size();
+    const ssize_t* fi = fit_idx.data();
+    {
+        py::gil_scoped_release nogil;
+        #pragma omp parallel for schedule(static)
+        for (ssize_t r = 0; r < nrow; ++r) {
+            const std::complex<float>* dr = d + (size_t)r * nchan * ncorr;
+            const bool* fr = fl ? fl + (size_t)r * nchan * ncorr : nullptr;
+            std::complex<float>* mr = mo + (size_t)r * nchan * ncorr;
+            std::complex<float>* lr = li + (size_t)r * nchan * ncorr;
+            for (ssize_t c = 0; c < ncorr; ++c) {
+                // sums over the valid fit values: finite and not flagged
+                double n = 0, sx = 0, sre = 0, sim = 0;
+                for (ssize_t q = 0; q < nfit; ++q) {
+                    const std::complex<float> v = dr[fi[q] * ncorr + c];
+                    if (!std::isfinite(v.real()) || !std::isfinite(v.imag())) continue;
+                    if (fr && fr[fi[q] * ncorr + c]) continue;
+                    n += 1; sx += xx[fi[q]]; sre += v.real(); sim += v.imag();
+                }
+                double a_re = 0, a_im = 0, b_re = 0, b_im = 0;    // model = a + b x
+                if (n >= order + 1) {
+                    const double xm = sx / n, rm = sre / n, im = sim / n;
+                    if (order == 0) {
+                        a_re = rm; a_im = im;
+                    } else {
+                        double sxx = 0, sxr = 0, sxi = 0;
+                        for (ssize_t q = 0; q < nfit; ++q) {
+                            const std::complex<float> v = dr[fi[q] * ncorr + c];
+                            if (!std::isfinite(v.real()) || !std::isfinite(v.imag())) continue;
+                            if (fr && fr[fi[q] * ncorr + c]) continue;
+                            const double dx = xx[fi[q]] - xm;
+                            sxx += dx * dx; sxr += dx * (v.real() - rm); sxi += dx * (v.imag() - im);
+                        }
+                        b_re = sxx > 0 ? sxr / sxx : 0.0;
+                        b_im = sxx > 0 ? sxi / sxx : 0.0;
+                        a_re = rm - b_re * xm;
+                        a_im = im - b_im * xm;
+                    }
+                }
+                for (ssize_t k = 0; k < nchan; ++k) {
+                    const double m_re = a_re + b_re * xx[k], m_im = a_im + b_im * xx[k];
+                    const std::complex<float> v = dr[k * ncorr + c];
+                    mr[k * ncorr + c] = std::complex<float>((float)m_re, (float)m_im);
+                    lr[k * ncorr + c] = std::complex<float>((float)(v.real() - m_re),
+                                                            (float)(v.imag() - m_im));
+                }
+            }
+        }
+    }
+    return {model, line};
+}
+
+// ---------------------------------------------------------------------------
+// annuli_accumulate: add one chunk to the sufficient statistics of the uv
+// annuli.  For every sample (row, channel, correlation) that is valid —
+// not flagged, row not flagged, row selected, weight > 0, line value nonzero
+// and finite, |value| <= max_amplitude when given, and a finite continuum
+// value when the continuum is accumulated too — and that falls in a channel
+// of the common grid and in an annulus, with b = |(u, v)| * nu / c:
+//   acc[grid_channel * n_bins + annulus] += (w Re, w Im, w, w b, 1)
+// and, when acc has 7 columns, also (w Re^2, w Im^2): the scatter of the
+// samples inside each cell, from which the noise is measured without
+// trusting the absolute scale of the weights.
+// Returns the number of samples rejected as corrupt (unflagged, weight > 0,
+// nonzero, but not finite or above max_amplitude).
+// ---------------------------------------------------------------------------
+int64_t annuli_accumulate(
+    py::array_t<double, py::array::c_style> acc_line, py::object acc_cont_obj,
+    VisArr line, py::object cont_obj, FlagArr flag, FlagArr flag_row, FlagArr row_ok,
+    py::array_t<float, py::array::c_style | py::array::forcecast> weight,
+    DblArr uvw, DblArr freq,
+    py::array_t<int64_t, py::array::c_style | py::array::forcecast> grid_index,
+    FlagArr grid_ok, DblArr edges, double max_amplitude)
+{
+    if (line.ndim() != 3) throw std::invalid_argument("line must be (nrow, nchan, ncorr)");
+    const ssize_t nrow = line.shape(0), nchan = line.shape(1), ncorr = line.shape(2);
+    const bool spectrum = weight.ndim() == 3;
+    if (flag.ndim() != 3 || flag.shape(0) != nrow || flag.shape(1) != nchan || flag.shape(2) != ncorr)
+        throw std::invalid_argument("flag must have the shape of line");
+    if (!(weight.ndim() == 2 && weight.shape(0) == nrow && weight.shape(1) == ncorr) &&
+        !(spectrum && weight.shape(0) == nrow && weight.shape(1) == nchan && weight.shape(2) == ncorr))
+        throw std::invalid_argument("weight must be (nrow, ncorr) or (nrow, nchan, ncorr)");
+    if (uvw.ndim() != 2 || uvw.shape(0) != nrow || uvw.shape(1) != 3)
+        throw std::invalid_argument("uvw must be (nrow, 3)");
+    if (freq.shape(0) != nchan || grid_index.shape(0) != nchan || grid_ok.shape(0) != nchan
+        || flag_row.shape(0) != nrow || row_ok.shape(0) != nrow)
+        throw std::invalid_argument("inconsistent lengths");
+    const ssize_t n_bins = edges.shape(0) - 1;
+    if (n_bins < 1 || acc_line.ndim() != 2 || (acc_line.shape(1) != 5 && acc_line.shape(1) != 7)
+        || acc_line.shape(0) % n_bins)
+        throw std::invalid_argument("acc must be (n_grid * n_bins, 5) or (n_grid * n_bins, 7)");
+    const ssize_t ncol = acc_line.shape(1);
+    const ssize_t n_grid = acc_line.shape(0) / n_bins;
+
+    const bool with_cont = !cont_obj.is_none();
+    VisArr cont;
+    py::array_t<double, py::array::c_style> acc_cont;
+    if (with_cont) {
+        cont = cont_obj.cast<VisArr>();
+        acc_cont = acc_cont_obj.cast<py::array_t<double, py::array::c_style>>();
+        if (cont.ndim() != 3 || cont.shape(0) != nrow || cont.shape(1) != nchan || cont.shape(2) != ncorr
+            || acc_cont.ndim() != 2 || acc_cont.shape(0) != acc_line.shape(0) || acc_cont.shape(1) != ncol)
+            throw std::invalid_argument("continuum arrays have the wrong shape");
+    }
+
+    const std::complex<float>* L = line.data();
+    const std::complex<float>* C = with_cont ? cont.data() : nullptr;
+    const bool* F = flag.data();
+    const bool* FR = flag_row.data();
+    const bool* RO = row_ok.data();
+    const float* W = weight.data();
+    const double* U = uvw.data();
+    const double* FQ = freq.data();
+    const int64_t* GI = grid_index.data();
+    const bool* GO = grid_ok.data();
+    const double* E = edges.data();
+    double* AL = acc_line.mutable_data();
+    double* AC = with_cont ? acc_cont.mutable_data() : nullptr;
+    const size_t acc_size = (size_t)n_grid * n_bins * ncol;
+    const bool scatter = ncol == 7;
+    const bool check_amp = max_amplitude >= 0.0;
+    int64_t n_rejected = 0;
+
+    // Each thread accumulates a contiguous block of rows (static schedule)
+    // into its own buffers, which are then added in thread order: the result
+    // is the same at every run with the same number of threads.
+    std::vector<std::vector<double>> part_l, part_c;
+    {
+        py::gil_scoped_release nogil;
+        #pragma omp parallel reduction(+:n_rejected)
+        {
+            #pragma omp single
+            {
+                part_l.assign(omp_get_num_threads(), std::vector<double>());
+                part_c.assign(omp_get_num_threads(), std::vector<double>());
+            }
+            std::vector<double>& al = part_l[omp_get_thread_num()];
+            std::vector<double>& ac = part_c[omp_get_thread_num()];
+            al.assign(acc_size, 0.0);
+            ac.assign(with_cont ? acc_size : 0, 0.0);
+            #pragma omp for schedule(static)
+            for (ssize_t r = 0; r < nrow; ++r) {
+                if (!RO[r] || FR[r]) continue;
+                const double q = std::sqrt(U[r*3+0] * U[r*3+0] + U[r*3+1] * U[r*3+1]);
+                for (ssize_t k = 0; k < nchan; ++k) {
+                    const double b = q * (FQ[k] / vista::C_LIGHT);
+                    ssize_t bin = (ssize_t)(std::upper_bound(E, E + n_bins + 1, b) - E) - 1;
+                    const bool in_band = bin >= 0 && bin < n_bins && GO[k];
+                    const int64_t g = std::min<int64_t>(std::max<int64_t>(GI[k], 0), n_grid - 1);
+                    const size_t base = ((size_t)g * n_bins + (size_t)std::min<ssize_t>(std::max<ssize_t>(bin, 0), n_bins - 1)) * ncol;
+                    for (ssize_t c = 0; c < ncorr; ++c) {
+                        const size_t o = ((size_t)r * nchan + k) * ncorr + c;
+                        if (F[o]) continue;
+                        const double w = spectrum ? W[o] : W[(size_t)r * ncorr + c];
+                        if (!(w > 0)) continue;
+                        const std::complex<float> v = L[o];
+                        if (v.real() == 0.0f && v.imag() == 0.0f) continue;
+                        bool good = std::isfinite(v.real()) && std::isfinite(v.imag());
+                        if (good && check_amp)
+                            good = std::hypot((double)v.real(), (double)v.imag()) <= max_amplitude;
+                        std::complex<float> cv(0.0f, 0.0f);
+                        if (good && with_cont) {
+                            cv = C[o];
+                            bool ok = std::isfinite(cv.real()) && std::isfinite(cv.imag());
+                            if (ok && check_amp)
+                                ok = std::hypot((double)cv.real(), (double)cv.imag()) <= max_amplitude;
+                            good = ok;
+                        }
+                        if (!good) { ++n_rejected; continue; }
+                        if (!in_band) continue;
+                        al[base + 0] += w * v.real();
+                        al[base + 1] += w * v.imag();
+                        al[base + 2] += w;
+                        al[base + 3] += w * b;
+                        al[base + 4] += 1.0;
+                        if (scatter) {
+                            al[base + 5] += w * (double)v.real() * (double)v.real();
+                            al[base + 6] += w * (double)v.imag() * (double)v.imag();
+                        }
+                        if (with_cont) {
+                            ac[base + 0] += w * cv.real();
+                            ac[base + 1] += w * cv.imag();
+                            ac[base + 2] += w;
+                            ac[base + 3] += w * b;
+                            ac[base + 4] += 1.0;
+                            if (scatter) {
+                                ac[base + 5] += w * (double)cv.real() * (double)cv.real();
+                                ac[base + 6] += w * (double)cv.imag() * (double)cv.imag();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (size_t t = 0; t < part_l.size(); ++t) {
+            const std::vector<double>& al = part_l[t];
+            for (size_t i = 0; i < acc_size; ++i) AL[i] += al[i];
+            if (with_cont) {
+                const std::vector<double>& ac = part_c[t];
+                for (size_t i = 0; i < acc_size; ++i) AC[i] += ac[i];
+            }
+        }
+    }
+    return n_rejected;
+}
+
+// =============================================================================
+// Python module
+// =============================================================================
 PYBIND11_MODULE(ms_ops, m)
 {
-    m.def("build_regrid_plan", &build_regrid_plan,
-          py::arg("freq_old"), py::arg("factor"), py::arg("start_hz") = -1.0);
-
-    m.def("regrid_kernel", &regrid_kernel,
-          py::arg("vis"), py::arg("flag"), py::arg("freq_old"), py::arg("freq_new"));
-
-    m.def("phase_shift", &phase_shift,
-          py::arg("vis"), py::arg("uvw"), py::arg("freq"),
-          py::arg("ra_old"), py::arg("dec_old"), py::arg("ra_new"), py::arg("dec_new"));
-
-    m.def("regrid_and_shift", &regrid_and_shift,
-          py::arg("vis"), py::arg("flag"), py::arg("uvw"),
-          py::arg("freq_old"), py::arg("freq_new"),
-          py::arg("ra_old"), py::arg("dec_old"), py::arg("ra_new"), py::arg("dec_new"));
-
-    m.def("restframe_uvw", &restframe_uvw,
-          py::arg("uvw"), py::arg("z"));
-
-    m.def("scale_array", &scale_array,
-          py::arg("arr"), py::arg("factor"));
-
-    m.def("restframe_and_shift", &restframe_and_shift,
-          py::arg("vis"), py::arg("uvw"), py::arg("freq_old_rf"), py::arg("z"),
-          py::arg("ra_old"), py::arg("dec_old"), py::arg("ra_new"), py::arg("dec_new"));
+    m.def("continuum_subtract", &continuum_subtract,
+          py::arg("data"), py::arg("fit_mask"), py::arg("x"), py::arg("order"),
+          py::arg("flag") = py::none(),
+          "Per-row polynomial continuum (order 0 or 1) fitted on the unflagged, finite "
+          "values of the fit channels; returns (model, data - model).");
+    m.def("annuli_accumulate", &annuli_accumulate,
+          py::arg("acc_line"), py::arg("acc_cont"), py::arg("line"), py::arg("cont"),
+          py::arg("flag"), py::arg("flag_row"), py::arg("row_ok"), py::arg("weight"),
+          py::arg("uvw"), py::arg("freq"), py::arg("grid_index"), py::arg("grid_ok"),
+          py::arg("edges"), py::arg("max_amplitude") = -1.0,
+          "Add a chunk to the uv-annulus sufficient statistics; returns the "
+          "number of corrupt samples rejected.");
+    m.doc() = "ViSta compute kernel: rest-framing, phase shift and rebinning "
+              "(C++, OpenMP)";
 
     m.def("full_pipeline", &full_pipeline,
-          py::arg("vis"), py::arg("flag"), py::arg("uvw"), py::arg("z"),
-          py::arg("freq_old_rf"),
+          py::arg("vis"), py::arg("flag"), py::arg("uvw"), py::arg("z"), py::arg("freq_old_rf"),
           py::arg("ra_old"), py::arg("dec_old"), py::arg("ra_new"), py::arg("dec_new"),
-          py::arg("freq_new"), py::arg("vis_scale") = 1.0,
-          py::arg("width_old_rf") = py::none(),
-          "Pipeline completa corretta: restframe -> centering -> rebinning overlap. "
-          "Restituisce (vis_out, flag_out, uvw_out). "
-          "vis_in complex64 convertito a float64 prima del phase-shift. "
-          "weight_scale calcolato in Python come R = df_new / df_old_obs. "
-          "vis_scale moltiplica le visibilita' in uscita (correzione di primary beam, 1/A).");
+          py::arg("freq_new"), py::arg("width_old_rf") = py::none(),
+          "One chunk (OpenMP, GIL released).  "
+          "Returns (vis_out, flag_out, uvw_out).");
 
-    m.def("primary_beam_gain", &primary_beam_gain,
-          py::arg("ra_old"), py::arg("dec_old"), py::arg("ra_new"), py::arg("dec_new"),
-          py::arg("nu_obs"), py::arg("dish_diameter"),
-          "Risposta del primary beam gaussiano (FWHM = 1.2 c / nu D) nella posizione "
-          "di stacking, rispetto al phase centre originale.");
+    m.def("omp_max_threads", []() { return omp_get_max_threads(); },
+          "OpenMP threads used by the CPU kernel.");
+    m.def("omp_set_threads", [](int n) { omp_set_num_threads(n); }, py::arg("n"),
+          "Set the OpenMP threads of the CPU kernel.");
 }
-

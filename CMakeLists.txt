@@ -22,39 +22,18 @@ endif()
 # -----------------------------------------------------------------------
 find_package(OpenMP REQUIRED)
 
-# -----------------------------------------------------------------------
-# Optional CUDA support  (-DWITH_CUDA=ON)
-# -----------------------------------------------------------------------
-option(WITH_CUDA "Build with CUDA/GPU support" OFF)
+pybind11_add_module(ms_ops src/ms_ops.cpp)
+target_compile_options(ms_ops PRIVATE -O3)
+target_link_libraries(ms_ops PRIVATE OpenMP::OpenMP_CXX)
+target_include_directories(ms_ops PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
-if(WITH_CUDA)
-    enable_language(CUDA)
-    find_package(CUDAToolkit REQUIRED)
-    message(STATUS "Build: CPU + GPU (OpenMP + CUDA)")
-
-    pybind11_add_module(ms_ops
-        src/ms_ops.cpp
-        src/ms_ops_cuda.cu
-    )
-    target_compile_definitions(ms_ops PRIVATE WITH_CUDA)
-    target_compile_options(ms_ops PRIVATE
-        $<$<COMPILE_LANGUAGE:CXX>:-O3>
-        $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>
-    )
-    target_link_libraries(ms_ops PRIVATE
-        OpenMP::OpenMP_CXX
-        CUDA::cudart
-    )
+# -----------------------------------------------------------------------
+# Install the compiled module
+# -----------------------------------------------------------------------
+# pip install . (scikit-build-core): into the wheel; cmake --install: into
+# vista/ of this checkout
+if(SKBUILD)
+    install(TARGETS ms_ops LIBRARY DESTINATION vista)
 else()
-    message(STATUS "Build: CPU only (OpenMP)")
-    pybind11_add_module(ms_ops src/ms_ops.cpp)
-    target_compile_options(ms_ops PRIVATE -O3)
-    target_link_libraries(ms_ops PRIVATE OpenMP::OpenMP_CXX)
+    install(TARGETS ms_ops LIBRARY DESTINATION ${CMAKE_SOURCE_DIR}/vista)
 endif()
-
-# -----------------------------------------------------------------------
-# Install the compiled module into the vista package directory
-# -----------------------------------------------------------------------
-install(TARGETS ms_ops
-    LIBRARY DESTINATION ${CMAKE_SOURCE_DIR}/vista
-)

@@ -1,205 +1,128 @@
 <p align="left">
-  <img src="logo.png" alt="ViSta logo" width="200">
+  <img src="logo.png" alt="ViSta logo" width="160">
 </p>
 
-# ViSta — Visibility Stacking tool
+# ViSta — Visibility Stacking
 
-**ViSta** is an HPC-optimised pipeline for stacking interferometric observations directly in the visibility (Fourier) domain. It combines datasets from sources at different redshifts, observed with different telescopes and array configurations, by rescaling, re-centring, and regridding each input Measurement Set onto a common rest-frame *uv*-plane before stacking them into a single unified observation.
+[![Documentation](https://readthedocs.org/projects/vista-hpc/badge/?version=latest)](https://vista-hpc.readthedocs.io/en/latest/)
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/martitors/ViSta-HPC/blob/main/examples/ViSta_tutorial.ipynb)
+[![PASP](https://img.shields.io/badge/PASP-137%2C%20124501-blue)](https://doi.org/10.1088/1538-3873/ae1faf)
+[![SPIE](https://img.shields.io/badge/Proc.%20SPIE-14153%2C%20141531X-blue)](https://doi.org/10.1117/12.3103792)
 
-The method is described in:
+**ViSta** stacks interferometric observations of many faint sources in the
+**visibility (uv) plane** and measures the stacked emission: line profile,
+flux, width, size, continuum and significance. Each dataset can have its own
+redshift, telescope, array configuration, spectral setup and phase centre:
+ViSta re-centres it on its source, brings it to the rest frame and regrids it
+onto a common grid, and measures the stack directly on the visibilities.
 
-> Torsello et al. (2025), *The ViSta method for optimized stacking of broadband interferometric data in the Fourier domain*, PASP 137, 124501. [doi:10.1088/1538-3873/ae1faf](https://doi.org/10.1088/1538-3873/ae1faf)
-
-This repository contains the HPC reimplementation (ViSta v2), which replaces the original CASA-based pipeline with a self-contained Python package backed by a compiled C++/OpenMP kernel with optional GPU (CUDA) acceleration.
-
----
+**Documentation: <https://vista-hpc.readthedocs.io>** — installation, every
+step of the stacking, the measurement, the command line, a complete worked
+example, the parameters and the API.
 
 ## Features
 
-- **>10× faster** than the original CASA-based pipeline on a single CPU node
-- **No intermediate data products** written to disk
-- **Multi-threaded** read/compute/write pipeline (producer–consumer model)
-- **Optional GPU acceleration** via CUDA (transparent fallback to CPU if no GPU is available)
-- Supports any telescope using the **Measurement Set** format (ALMA, VLA, MeerKAT, eMERLIN, NOEMA, ...)
-- Each input MS can have a different redshift, array configuration, spectral setup, and phase centre
-
----
-
-## Requirements
-
-### Python dependencies
-```
-numpy >= 1.21
-dask >= 2022.1
-dask-ms >= 0.2.18
-xarray >= 0.19
-```
-
-### Build dependencies
-- CMake >= 3.18
-- GCC with OpenMP support
-- pybind11 (`pip install pybind11`)
-- *(optional)* CUDA Toolkit >= 11.0 for GPU support
-
----
+- **One pass over the data**: re-centring, rest-framing, regridding, continuum
+  subtraction and compression while the stack is written, when the stack is
+  measured
+- **Fast**: reader processes, a GIL-free C++/OpenMP kernel and parallel
+  writers; 50 datasets of 1000 channels are stacked, subtracted and
+  measured in about 30 s on 32 cores
+- **Measured in the uv plane**: one fit of all channels and baselines, with the
+  noise measured from the data, the size of the source and the significance
+- **Companions**: other sources in the fields are fitted with the target and
+  removed, with their line when their redshift is known
+- **Zarr or Measurement Set** output; `export_ms` for imaging tools
+- Any telescope that writes **Measurement Sets** (ALMA, VLA, NOEMA, MeerKAT, ...)
 
 ## Installation
 
-### 1. Clone the repository
 ```bash
 git clone https://github.com/martitors/ViSta-HPC.git
 cd ViSta-HPC
+pip install .                                      # builds the kernel, Python >= 3.10
 ```
 
-### 2. Install Python dependencies
+## Quick start
+
 ```bash
-pip install -r requirements.txt
+vista-hpc --input input_list.txt --output-name co32 --verbose \
+               --line-freq 345.79599 --line-window 500 --velocity-range 900 --extract
 ```
 
-### 3. Build the C++/OpenMP kernel
-
-**CPU only:**
-```bash
-mkdir build && cd build
-cmake ..
-make -j$(nproc)
-make install
-cd ..
-```
-
-**With GPU (CUDA) support:**
-```bash
-mkdir build && cd build
-cmake .. -DWITH_CUDA=ON
-make -j$(nproc)
-make install
-cd ..
-```
-
-The compiled module (`ms_ops.so`) will be installed into the `vista/` directory automatically.
-
----
-
-## Usage
-
-### Input file format
-
-Create a plain text file with one Measurement Set per line:
-
-```
-# <ms_path>  <redshift>  <RA>  <Dec>  [FIELD_ID]  [SPW_ID]
-/path/to/obs1.ms  2.310  12:34:56.7  +12:34:56.7
-/path/to/obs2.ms  1.987  12:34:56.7  +12:34:56.7  0  1
-/path/to/obs3.ms  2.105  12:34:56.7  +12:34:56.7
-```
-
-- `FIELD_ID` and `SPW_ID` are optional (default: 0)
-- Lines starting with `#` are ignored
-
-### Python API
+or from Python:
 
 ```python
 from vista import ViSta
 
-pipeline = ViSta(
-    input_file="input_list.txt",
-    chunk_rows=5000,   # baseline rows per processing chunk
-    verbose=True,
-)
-
-pipeline.run(
-    ms_out="stacked_output.ms",
-    central_freq=153.253e9,   # rest-frame central frequency [Hz]
-    nchan_out=1000,           # number of output channels
-)
+v = ViSta("input_list.txt", output_name="co32")    # input, output, how it runs
+v.stack(line_freq=345.79599, line_window=500, velocity_range=900)   # the line and the band
+v.extract(fwhm_range=(100, 600))                   # the measurement (skip it: only the stack)
+v.help()                                           # every option: its value now, what it can be
+result = v.run()
+print(result)
 ```
 
-See `examples/run_vista.py` for a complete example.
+with `input_list.txt` holding one dataset per line:
+`<ms_path> <redshift> <RA> <Dec> [FIELD_ID] [SPW_IDS] [NORM]`. The redshifts
+are taken in LSRK and the inputs are brought to it; add `--frame BARY`
+(`v.stack(..., frame="BARY")`) if yours are barycentric. Several lines:
+`v.stack(line_freq=[f1, f2], line_window=[w1, w2])`.
 
----
+The stack is written as a Zarr store (`co32.zarr`; an output name ending in
+`.ms` gives a Measurement Set). With `extract()` the continuum is subtracted
+and the stack compressed while it is written, in one pass; without it the
+stack is written as it is, and the continuum is subtracted when it is
+measured later. `v.stack(..., continuum="subtract" | "fit" | "none")` chooses
+otherwise.
 
-## Configuration
-
-| Parameter | Description | Default |
-|---|---|---|
-| `chunk_rows` | Baseline rows processed per chunk | 5000 |
-| `nchan_out` | Number of output channels | auto (widest coverage) |
-| `central_freq` | Rest-frame central frequency of output grid [Hz] | required |
-| `pb_correction` | Correct each MS for the primary beam at the stacking position: visibilities / A, weights * A² (Gaussian beam, FWHM = 1.2 c / ν D, at ν = `central_freq`/(1+z), D from the MS) | `True` |
-| `OMP_NUM_THREADS` | Number of OpenMP threads (set as env variable) | all cores |
-
-For GPU runs, the batch size (number of MSs dispatched per CUDA kernel launch) is set inside the pipeline and defaults to 20. Larger batches improve overlap between GPU compute and I/O; very large batches (> sample size) reduce pipeline overlap.
-
----
-
-## Repository structure
-
-```
-ViSta-HPC/
-├── vista/               # Python package
-│   ├── __init__.py
-│   └── pipeline.py      # Main ViSta class
-├── src/                 # C++ / CUDA kernel
-│   ├── ms_ops.cpp       # OpenMP kernel (+ GPU dispatch)
-│   └── ms_ops_cuda.cu   # CUDA kernel
-├── examples/
-│   ├── run_vista.py
-│   └── example_input_list.txt
-├── CMakeLists.txt
-├── requirements.txt
-└── README.md
-```
-
----
-
-## Post-processing
-
-After stacking, the output MS can be processed with any tool that supports the Measurement Set format:
-
-- **Imaging**: `tclean` (CASA) or [WSClean](https://wsclean.readthedocs.io/)
-- **Visibility-plane fitting**: [UVMultiFit](https://github.com/marti-vidal-i/UVMultiFit)
-- **Continuum subtraction**: `uvcontsub` (CASA)
-
----
+The [worked example](https://vista-hpc.readthedocs.io/en/latest/examples/index.html)
+(`examples/ViSta_tutorial.ipynb`, runs on
+[Google Colab](https://colab.research.google.com/github/martitors/ViSta-HPC/blob/main/examples/ViSta_tutorial.ipynb))
+stacks simulated ALMA data and changes one option at a time, against the
+true signal (`result.plot()`, `vista.compare`).
 
 ## Citation
 
-If you use ViSta in your research, please cite:
+> Torsello et al. (2025), *The ViSta method for stacking in the Fourier domain
+> and its application to the dusty star-forming galaxies in the ALMA Science
+> Archive*, PASP 137, 124501,
+> [doi:10.1088/1538-3873/ae1faf](https://doi.org/10.1088/1538-3873/ae1faf)
+>
+> Torsello et al. (2026), *The ViSta method for optimized stacking of broadband
+> interferometric data in the Fourier domain*, Proc. SPIE 14153, 141531X,
+> [doi:10.1117/12.3103792](https://doi.org/10.1117/12.3103792)
 
 ```bibtex
 @article{Torsello2025,
   author  = {Torsello, M. and Massardi, M. and Liuzzo, E. and
              Gururajan, G. and Perrotta, F. and Lapi, A.},
-  title   = {The {ViSta} method for optimized stacking of broadband
-             interferometric data in the {Fourier} domain},
+  title   = {The {ViSta} method for stacking in the {Fourier} domain and its
+             application to the dusty star-forming galaxies in the {ALMA}
+             Science Archive},
   journal = {Publ. Astron. Soc. Pac.},
   volume  = {137},
+  number  = {12},
   pages   = {124501},
   year    = {2025},
   doi     = {10.1088/1538-3873/ae1faf}
 }
-```
 
----
+@inproceedings{Torsello2026,
+  author    = {Torsello, M. and Massardi, M. and Liuzzo, E. and
+               Gururajan, G. and Perrotta, F. and Lapi, A.},
+  title     = {The {ViSta} method for optimized stacking of broadband
+               interferometric data in the {Fourier} domain},
+  booktitle = {Radio Telescopes, Technologies, and Methods},
+  series    = {Proc. SPIE},
+  volume    = {14153},
+  pages     = {141531X},
+  year      = {2026},
+  doi       = {10.1117/12.3103792}
+}
+```
 
 ## License
 
-This project is licensed under the MIT License.
-
----
-
-## Changelog — v2.1
-
-- **Thread-safe Casacore access**: global + per-MS locking for safe concurrent reads
-- **Lazy materialisation**: vis/flag data kept as lazy Dask arrays, materialised one chunk at a time (peak RAM capped)
-- **Adaptive chunk sizing**: `chunk_rows` auto-reduced for wide-bandwidth data (target ~512 MB/chunk)
-- **Input channel pre-slicing**: only channels overlapping the output window are read from disk
-- **SPW frequency sorting**: merged axis always monotonically increasing in the same MS
-- **`velocity_range_kms` parameter**: set output bandwidth as a velocity range instead of channel count
-- **Automatic `OBSERVE_TARGET` filtering**: calibrator scans excluded via STATE subtable
-- **`CORRECTED_DATA` preference**: uses calibrated column when available, falls back to `DATA`
-- **Constant-column bulk write**: `FEED1`/`FEED2`/`PROCESSOR_ID`/... written once via `putcol` instead of per-chunk
-- **Full subtable set**: output includes FIELD, DATA_DESCRIPTION, ANTENNA, POLARIZATION, OBSERVATION, FEED, SOURCE
-- **Dynamic `REST_FREQUENCY`**: SOURCE table uses `central_freq` instead of hardcoded CO(4-3)
-- **Parallel reader pool**: multiple reader workers on SLURM, single reader on laptop
-- **English docstrings**: all comments and documentation rewritten in English
+MIT. The changes of every version are in the
+[changelog](https://vista-hpc.readthedocs.io/en/latest/reference/changelog.html).

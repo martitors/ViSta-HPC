@@ -1,0 +1,33 @@
+[build-system]
+requires = ["scikit-build-core>=0.8", "pybind11>=2.10"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "vista-hpc"
+version = "3.0.0"
+description = "Visibility-domain stacking of interferometric data"
+readme = "README.md"
+authors = [{ name = "Martina Torsello" }]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.21",
+    "dask>=2022.1",
+    "dask-ms>=0.2.18",
+    "xarray>=0.19",
+    "python-casacore>=3.5",   # stacking: reading and writing the MSs
+    "zarr>=2.12",             # the stack: Zarr store (zarr 2 or 3)
+    "numcodecs>=0.10",
+    "astropy>=5.0",           # stacking: coordinates; vista.extract: distances
+    "scipy>=1.7",             # vista.extract: profile and uv-plane fitting
+    "matplotlib>=3.4",        # diagnostic plots
+]
+
+[project.urls]
+Homepage = "https://github.com/martitors/ViSta-HPC"
+
+[project.scripts]
+vista-hpc = "vista.cli:main"
+
+[tool.scikit-build]
+cmake.build-type = "Release"
+wheel.packages = ["vista"]
