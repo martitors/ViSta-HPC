@@ -17,18 +17,18 @@ shell what {class}`vista.ViSta` does from Python: every option of
 ```bash
 # everything: stack, subtract the continuum, compress, measure
 vista-hpc --input input_list.txt --output-name co32 --verbose \
-               --line-freq 345.79599 --line-window 500 --velocity-range 900 --extract
+          --line-freq 345.79599 --line-window 500 --velocity-range 900 --extract
 
 # only the stack (for imaging, or to measure later)
 vista-hpc --input input_list.txt --output-name co32 --line-freq 345.79599 --line-window 500
 
 # the measurement again (seconds), with limits on the centre and the width
 vista-hpc --input input_list.txt --output-name co32 --line-freq 345.79599 --line-window 500 \
-               --only extract --extract --v0-range=-200:200 --fwhm-range 100:600
+          --only extract --extract --v0-range=-200:200 --fwhm-range 100:600
 
 # two lines, each with its own window; the continuum also kept out between them
 vista-hpc --input input_list.txt --line-freq 345.79599 344.98857 \
-               --line-window 350 350 --exclude-between --velocity-range 1250 --extract
+          --line-window 350 350 --exclude-between --velocity-range 1250 --extract
 
 # the continuum left in the data and fitted with the line
 vista-hpc --input input_list.txt --line-freq 345.79599 --continuum fit --extract
@@ -38,7 +38,7 @@ vista-hpc --input input_list.txt --output-name dust --extract
 
 # only the continuum again, with the size measured on the line
 vista-hpc --input input_list.txt --output-name co32 --line-freq 345.79599 --line-window 500 \
-               --only extract --extract --measure continuum --continuum-model line
+          --only extract --extract --measure continuum --continuum-model line
 
 # the stack as a Measurement Set
 vista-hpc export co32.zarr co32.ms

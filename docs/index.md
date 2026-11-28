@@ -41,9 +41,9 @@ Each dataset is centred on its source, brought to the rest frame by scaling
 its frequencies and uv coordinates by (1 + z), regridded onto a common
 spectral grid, and combined with the others into a single stack, as if it
 were one more observation of the same target. This package implements it
-with a compiled C++/OpenMP kernel, following Torsello et al. (2026), *The ViSta method for optimized
-stacking of broadband interferometric data in the Fourier domain*, Proc.
-SPIE 14153, 141531X
+with a compiled C++/OpenMP kernel, following Torsello et al. (2026), *The
+ViSta method for optimized stacking of broadband interferometric data in
+the Fourier domain*, Proc. SPIE 14153, 141531X
 ([doi:10.1117/12.3103792](https://doi.org/10.1117/12.3103792)).
 
 ## What it does
@@ -53,8 +53,8 @@ SPIE 14153, 141531X
   into statistics happen while the stack is written; nothing is read twice,
   no intermediate datasets.
 - **Fast**: reader processes, a GIL-free C++/OpenMP kernel and parallel
-  writers work at the same time; 50 datasets of 1000 channels
-  are stacked, subtracted and measured in about 30 s on 32 cores.
+  writers work at the same time; 50 datasets of 1000 channels are stacked,
+  subtracted and measured in about 30 s on 32 cores.
 - **Measured in the uv plane**: the line is fitted on all channels and
   baselines at once, `F · φ(v) · g(b)`, with the noise measured from the
   data, the correlation between channels in every error, the size of the
@@ -62,8 +62,7 @@ SPIE 14153, 141531X
 - **Line and continuum together**: the continuum is subtracted and measured
   on its own, or fitted with the line; the sizes from the two are compared,
   and a weak line can be measured with the size of the continuum, the error
-  of that size included. A continuum without any line
-  can be stacked too.
+  of that size included. A continuum without any line can be stacked too.
 - **Results that explain themselves**: a report that says what was measured
   and why each choice was made, one dictionary with every number, and
   figures made to be read at a glance.
@@ -77,8 +76,7 @@ SPIE 14153, 141531X
 
 ```bash
 git clone https://github.com/martitors/ViSta-HPC.git && cd ViSta-HPC
-pip install -r requirements.txt pybind11
-cmake -S . -B build && cmake --build build -j && cmake --install build
+pip install .                     # builds the kernel: Python >= 3.10, a C++ compiler with OpenMP
 vista-hpc --input input_list.txt --line-freq 345.79599 --line-window 500 --extract
 ```
 

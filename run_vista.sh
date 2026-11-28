@@ -2,9 +2,10 @@
 # ============================================================================
 # run_vista.sh — stack and, with --extract, measure
 #
-# The command line of vista.ViSta: every option of ViSta(), stack() and
-# extract() is a flag here (python -m vista --help lists them all).  Without
-# --extract only the stack is written.
+# The command line of vista.ViSta, from a checkout: every option of ViSta(),
+# stack() and extract() is a flag here (python -m vista --help lists them
+# all).  After pip install the same command is vista-hpc.  Without --extract
+# only the stack is written.
 #
 #   the stack (continuum subtracted), its statistics and the measurement:
 #   ./run_vista.sh --input input_list.txt --line-freq 345.796GHz --line-window 500 --extract

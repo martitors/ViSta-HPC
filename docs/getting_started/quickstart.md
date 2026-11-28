@@ -40,11 +40,14 @@ What `run()` does, for every observation, in one pass over the data:
 2. brings the frequencies to the rest frame of the galaxy;
 3. puts the channels on a grid common to all the observations;
 4. fits the continuum on the channels **outside** the line window and
-   subtracts it.
+   subtracts it;
+5. adds the visibilities to a small file of sums (the *statistics*).
 
-The result is one dataset, `co32.zarr`: the stack. With `extract()` the
-stack is then compressed into a small file of sums (the *statistics*) and
-measured. The [stacking pages](../stacking/index) explain every step.
+The result is one dataset, `co32.zarr` (the stack), and the measurement,
+made on the statistics. Steps 4 and 5 are done because `extract()` was
+called: without it the stack is written as it is, and the continuum is
+subtracted when it is measured later. The [stacking pages](../stacking/index)
+explain every step.
 
 Every other option has a default. `v.help()` lists them all, with their
 value now, what they can be and what they do.
@@ -154,7 +157,7 @@ Things you may want to change, each explained on its page:
 
 ```bash
 vista-hpc --input input_list.txt --output-name co32 --verbose \
-               --line-freq 345.79599 --line-window 500 --velocity-range 900 --extract
+          --line-freq 345.79599 --line-window 500 --velocity-range 900 --extract
 ```
 
 It writes the same files ([all the options](../command_line)).

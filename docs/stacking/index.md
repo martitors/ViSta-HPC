@@ -14,7 +14,7 @@ input list ──► for every dataset, chunk by chunk:
                  3. rest-frame           frequencies × (1+z), baselines / (1+z) (Rest frame)
                  4. regrid               onto the common channel grid           (Spectral grid)
                  5. subtract the continuum, row by row     (with extract())     (Continuum)
-                 6. compress into statistics per annulus                        (Compression)
+                 6. compress into statistics per annulus   (with extract())     (Compression)
                  7. write                one spectral window per dataset        (The stack on disk)
 ```
 

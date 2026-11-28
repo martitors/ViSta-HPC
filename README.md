@@ -40,14 +40,21 @@ example, the parameters and the API.
 ```bash
 git clone https://github.com/martitors/ViSta-HPC.git
 cd ViSta-HPC
-pip install .                                      # builds the kernel, Python >= 3.10
+pip install .
 ```
+
+`pip install .` builds the compiled kernel and installs the package, its
+dependencies and the command `vista-hpc`. It needs Python 3.10 or later and
+a C++ compiler with OpenMP; CASA is not needed. On a cluster, install on the
+kind of machine that will run the stacking. To work from a checkout without
+installing, see the
+[installation page](https://vista-hpc.readthedocs.io/en/latest/getting_started/installation.html).
 
 ## Quick start
 
 ```bash
 vista-hpc --input input_list.txt --output-name co32 --verbose \
-               --line-freq 345.79599 --line-window 500 --velocity-range 900 --extract
+          --line-freq 345.79599 --line-window 500 --velocity-range 900 --extract
 ```
 
 or from Python:
