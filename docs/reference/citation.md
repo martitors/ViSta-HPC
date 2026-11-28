@@ -47,4 +47,5 @@ the paper of this optimized version:
 
 ## License
 
-ViSta is distributed under the MIT License.
+Copyright (c) 2025-2026 Martina Torsello. ViSta is distributed under the
+MIT License (the `LICENSE` file of the repository).

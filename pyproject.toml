@@ -8,6 +8,7 @@ version = "3.0.0"
 description = "Visibility-domain stacking of interferometric data"
 readme = "README.md"
 authors = [{ name = "Martina Torsello" }]
+license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.21",

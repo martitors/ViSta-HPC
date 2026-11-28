@@ -131,5 +131,7 @@ true signal (`result.plot()`, `vista.compare`).
 
 ## License
 
-MIT. The changes of every version are in the
+Copyright (c) 2025-2026 Martina Torsello. Distributed under the MIT License
+(see [LICENSE](LICENSE)): the code can be used, changed and shared, keeping
+the copyright notice. The changes of every version are in the
 [changelog](https://vista-hpc.readthedocs.io/en/latest/reference/changelog.html).
