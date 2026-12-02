@@ -524,7 +524,8 @@ class Stacker:
                 inline = InlineExtraction(
                     self.input_file, self._grid.freq, final, line, continuum,
                     stats_line, stats_continuum, binning, max_amplitude,
-                    verbose=bool(self.verbose))
+                    verbose=bool(self.verbose),
+                    dish_diameters=np.asarray(subtables["ANTENNA"]["DISH_DIAMETER"].values))
                 log(f"During the stacking: {inline.describe()}")
             elif line is not None or stats_continuum is not None:
                 warn("line / stats_continuum given without continuum or stats_line: "
