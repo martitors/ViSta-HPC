@@ -203,6 +203,30 @@ def primary_beam_gain(theta_rad: float, nu_obs_hz: float,
     return math.exp(-4.0 * math.log(2.0) * x * x)
 
 
+def baseline_beam_ratio(theta_rad: float, nu_obs_hz: float, dish_ref_m: float,
+                        dish1_m, dish2_m):
+    """Primary beam of every baseline relative to that of ``dish_ref_m``.
+
+    The response of a baseline is the product of the voltage patterns of its
+    two antennas, so for Gaussian beams it is the beam of
+    :func:`primary_beam_gain` with ``D^2 = (D1^2 + D2^2) / 2``.  The ratio
+    ``A_ij / A(dish_ref_m)`` corrects, row by row, the gain of one entry for
+    arrays that mix antennas of different diameters.  Antennas of unknown
+    diameter take the reference one.  Returns ``None`` when every baseline has
+    the reference beam, as in a homogeneous array, so that nothing changes.
+    """
+    if nu_obs_hz <= 0 or dish_ref_m <= 0 or theta_rad <= 0:
+        return None
+    d1 = np.asarray(dish1_m, dtype=np.float64)
+    d2 = np.asarray(dish2_m, dtype=np.float64)
+    ref2 = dish_ref_m * dish_ref_m
+    eff2 = np.where((d1 > 0) & (d2 > 0), 0.5 * (d1 * d1 + d2 * d2), ref2)
+    if np.allclose(eff2, ref2, rtol=1e-9, atol=0.0):
+        return None
+    x2 = (theta_rad * nu_obs_hz / (1.2 * 299792458.0)) ** 2
+    return np.exp(-4.0 * math.log(2.0) * x2 * (eff2 - ref2))
+
+
 # ---------------------------------------------------------------------------
 # cosmology and flux normalisation  (Eq. 27)
 # ---------------------------------------------------------------------------
@@ -289,4 +313,5 @@ def amplitude_factors(groups: Sequence[Sequence[Entry]],
 __all__ = ["Entry", "read_input_list", "group_by_position", "parse_ra",
            "parse_dec", "separation_arcsec", "alpha_factor",
            "luminosity_distance_mpc", "amplitude_factors",
-           "split_trailing_columns", "primary_beam_gain"]
+           "split_trailing_columns", "primary_beam_gain",
+           "baseline_beam_ratio"]

@@ -93,6 +93,27 @@ def data_descriptor_frequencies(ms_path: str) -> Dict[int, np.ndarray]:
     return {dd: per_spw[spw] for dd, spw in enumerate(dd_to_spw)}
 
 
+def row_beam_ratio(pb, z, dishes_rest, ant1, ant2):
+    """Primary beam of the baseline of every row relative to the gain of its
+    entry, from the diameters of its two antennas; None for a homogeneous
+    array.  ``pb`` is ``(A, theta_arcsec, dish_m, nu_obs_hz)`` of the entry,
+    ``dishes_rest`` the diameters of the ANTENNA table of the stack, divided
+    by 1+z of each input."""
+    from .sources import baseline_beam_ratio
+    _, theta_arcsec, dish_ref, nu_obs = pb
+    if dishes_rest is None or not np.isfinite(theta_arcsec):
+        return None
+    d = np.asarray(dishes_rest, dtype=float) * (1.0 + z)
+    n = len(d)
+    if n == 0:
+        return None
+    a1 = np.asarray(ant1, dtype=np.int64)
+    a2 = np.asarray(ant2, dtype=np.int64)
+    d1 = np.where((a1 >= 0) & (a1 < n), d[np.clip(a1, 0, n - 1)], 0.0)
+    d2 = np.where((a2 >= 0) & (a2 < n), d[np.clip(a2, 0, n - 1)], 0.0)
+    return baseline_beam_ratio(theta_arcsec / 206264.806, nu_obs, dish_ref, d1, d2)
+
+
 def primary_beam_of_entry(entry: Entry, nu_obs_hz: float):
     """Primary beam response at the source position, for one input line.
 
@@ -350,6 +371,12 @@ def compress_visibilities(ms_path: str,
 
     todo = [dd for dd in range(n_dd)
             if not all(dd in stored[tag] for tag in stored)]
+    try:                                  # rest-frame diameters of the stack
+        with _casacore_lock:
+            with _table(_subtable_path(ms_path, "ANTENNA")) as tb_ant:
+                dishes = np.asarray(tb_ant.getcol("DISH_DIAMETER"), dtype=float)
+    except Exception:
+        dishes = None
     max_amp = -1.0 if max_amplitude is None else float(max_amplitude)
     read_q = Queue(maxsize=2)
     failure = [None]
@@ -404,6 +431,8 @@ def compress_visibilities(ms_path: str,
                                 "WEIGHT_SPECTRUM" if has_weight_spectrum
                                 else "WEIGHT", start, n),
                             "line": selection.getcol(line_column, start, n),
+                            "ant1": selection.getcol("ANTENNA1", start, n),
+                            "ant2": selection.getcol("ANTENNA2", start, n),
                             "cont": (selection.getcol(continuum_column,
                                                       start, n)
                                      if do_continuum else None)}
@@ -442,13 +471,27 @@ def compress_visibilities(ms_path: str,
                     _checkpoint(outputs[tag], stored[tag])
             elif kind == "start":
                 grid_index = np.rint((freq - f0) / dnu).astype(np.int64)
+                entry = entries[dd]
+                nu_obs = ((line.rest_freq_hz if line is not None
+                           else float(np.median(freq))) / (1.0 + entry.z))
                 state = {"n_rows": item[2], "n_rejected": 0,
+                         "pb": primary_beam_of_entry(entry, nu_obs) + (nu_obs,),
                          "grid_index": grid_index,
                          "acc": {tag: np.zeros((n_grid * n_bins, 5))
                                  for tag in outputs}}
             elif kind == "chunk":
                 a = item[2]
                 t0 = time.perf_counter()
+                gain = row_beam_ratio(state["pb"], entries[dd].z, dishes,
+                                      a["ant1"], a["ant2"])
+                if gain is not None:              # visibilities / g, weights * g^2
+                    inv = (1.0 / gain).astype(np.float32)[:, None, None]
+                    a["line"] = a["line"] * inv
+                    if a["cont"] is not None:
+                        a["cont"] = a["cont"] * inv
+                    g2 = (gain * gain).astype(np.float32)
+                    a["weight"] = a["weight"] * (g2[:, None] if a["weight"].ndim == 2
+                                                 else g2[:, None, None])
                 sums_line, sums_cont, n_rejected = ms_ops.compress_chunk(
                     a["line"], a["cont"], a["weight"], a["flag"],
                     a["flag_row"], a["uvw"], freq, state["grid_index"], edges,
@@ -462,9 +505,7 @@ def compress_visibilities(ms_path: str,
                 entry = entries[dd]
                 n_rows, n_rejected = state["n_rows"], state["n_rejected"]
                 n_rejected_total += n_rejected
-                nu_obs = ((line.rest_freq_hz if line is not None
-                           else float(np.median(freq))) / (1.0 + entry.z))
-                pb_gain, pb_offset, pb_dish = primary_beam_of_entry(entry, nu_obs)
+                pb_gain, pb_offset, pb_dish, _ = state["pb"]
                 for tag in stored:
                     stored[tag].setdefault("primary_beam", {})[dd] = pb_gain
                 if verbose:
@@ -515,5 +556,5 @@ def compress_visibilities(ms_path: str,
 
 
 __all__ = ["compress_visibilities", "SufficientStatistics",
-           "accumulate_annuli", "build_global_grid",
+           "accumulate_annuli", "build_global_grid", "row_beam_ratio",
            "data_descriptor_frequencies", "FORMAT_VERSION"]
