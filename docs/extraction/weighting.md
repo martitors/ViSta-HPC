@@ -95,6 +95,13 @@ frequency of the line, with the dish diameter of the original Measurement
 Set. It is computed during the compression, which therefore needs the
 original Measurement Sets.
 
+In an array that mixes antennas of different diameters, every baseline has
+its own beam, the product of the voltage patterns of its two antennas, which
+is the Gaussian above with `D² = (D₁² + D₂²) / 2`. The compression then
+corrects every row by the ratio of the beam of its baseline to `A`, so the
+result is exact for any array. In a homogeneous array the ratio is one and
+nothing changes.
+
 ## The flux normalisation
 
 **What.** `flux_norm=True` rescales every galaxy by `flux_ref / NORM`.

@@ -74,6 +74,38 @@ def _kernel():
     return ms_ops if hasattr(ms_ops, "annuli_accumulate") else None
 
 
+def stack_dish_diameters(stack):
+    """DISH_DIAMETER of the ANTENNA table of a stack, in its rest frame
+    (divided by 1+z of each input), or None if it cannot be read."""
+    try:
+        if stack.kind == "zarr":
+            return np.asarray(stack._subtable("ANTENNA")["DISH_DIAMETER"][:], dtype=float)
+        with stack._sub("ANTENNA") as t:
+            return np.asarray(t.getcol("DISH_DIAMETER"), dtype=float)
+    except Exception:
+        return None
+
+
+def row_beam_ratio(pb, z, dishes_rest, ant1, ant2):
+    """Primary beam of the baseline of every row relative to the gain of its
+    entry, from the diameters of its two antennas; None for a homogeneous
+    array.  ``pb`` is ``(A, theta_arcsec, dish_m, nu_obs_hz)`` of the entry,
+    ``dishes_rest`` the diameters of the ANTENNA table of the stack."""
+    from .sources import baseline_beam_ratio
+    _, theta_arcsec, dish_ref, nu_obs = pb
+    if dishes_rest is None or not np.isfinite(theta_arcsec):
+        return None
+    d = np.asarray(dishes_rest, dtype=float) * (1.0 + z)
+    n = len(d)
+    if n == 0:
+        return None
+    a1 = np.asarray(ant1, dtype=np.int64)
+    a2 = np.asarray(ant2, dtype=np.int64)
+    d1 = np.where((a1 >= 0) & (a1 < n), d[np.clip(a1, 0, n - 1)], 0.0)
+    d2 = np.where((a2 >= 0) & (a2 < n), d[np.clip(a2, 0, n - 1)], 0.0)
+    return baseline_beam_ratio(theta_arcsec / 206264.806, nu_obs, dish_ref, d1, d2)
+
+
 def primary_beam_of_entry(entry: Entry, nu_obs_hz: float):
     """Primary beam response at the source position, for one input line.
 
@@ -168,7 +200,7 @@ def accumulate_annuli(accumulator, data, weight, b_lambda, grid_index,
 
 def accumulate_chunk(acc_line, acc_cont, line, cont, flag, flag_row, row_ok,
                      weight, uvw, freq, grid_index, grid_ok, edges,
-                     max_amplitude=None, kernel=None):
+                     max_amplitude=None, kernel=None, row_gain=None):
     """Add one chunk (row-first arrays, as read from the stack) to the
     accumulators; returns the number of corrupt samples rejected.
 
@@ -176,7 +208,18 @@ def accumulate_chunk(acc_line, acc_cont, line, cont, flag, flag_row, row_ok,
     flag       : bool [nrow, nchan, ncorr];  flag_row, row_ok : bool [nrow]
     weight     : [nrow, ncorr] (WEIGHT) or [nrow, nchan, ncorr] (WEIGHT_SPECTRUM)
     uvw        : [nrow, 3]
+    row_gain   : [nrow] or None, a gain of each row (the primary beam of its
+                 baseline relative to that of the entry): the visibilities
+                 are divided by it and the weights multiplied by its square
     """
+    if row_gain is not None:
+        g = np.asarray(row_gain, dtype=np.float64)
+        inv = (1.0 / g).astype(np.float32)[:, None, None]   # one pass, no upcast
+        line = line * inv
+        if cont is not None:
+            cont = cont * inv
+        g2 = (g * g).astype(np.float32)
+        weight = weight * (g2[:, None] if np.ndim(weight) == 2 else g2[:, None, None])
     if kernel is not None:
         return int(kernel.annuli_accumulate(
             acc_line, acc_cont, np.ascontiguousarray(line, np.complex64),
@@ -469,13 +512,17 @@ def _compress(stack, ms_path, entries, line, binning, out_line, out_continuum,
             continue
         grid_index = (np.zeros(n_chan, np.int64) if one_channel
                       else np.rint((freq - f0) / dnu).astype(np.int64))
+        nu_obs = ((line.rest_freq_hz if line is not None
+                   else float(np.median(freq))) / (1.0 + entry.z))
         plan[dd] = {"entry": entry, "freq": freq, "grid_index": grid_index,
+                    "pb": primary_beam_of_entry(entry, nu_obs) + (nu_obs,),
                     "grid_ok": (grid_index >= 0) & (grid_index < n_grid),
                     "left": len(pieces), "rows": 0, "rejected": 0,
                     "acc": {tag: np.zeros((n_grid * n_bins, N_ACC)) for tag in outputs}}
         tasks += [(dd, r0, n) for r0, n in pieces]
 
     totals = {"rejected": 0}
+    dishes = stack_dish_diameters(stack)
 
     def read(task):
         dd, r0, n = task
@@ -486,17 +533,18 @@ def _compress(stack, ms_path, entries, line, binning, out_line, out_continuum,
         p = plan[dd]
         row_ok = np.asarray(d["ANTENNA1"]) != np.asarray(d["ANTENNA2"])
         p["rows"] += int(np.count_nonzero(row_ok))
+        gain = row_beam_ratio(p["pb"], p["entry"].z, dishes,
+                              d["ANTENNA1"], d["ANTENNA2"])
         p["rejected"] += accumulate_chunk(
             p["acc"]["line"], p["acc"].get("continuum"), d[line_column],
             d.get(continuum_column) if do_continuum else None,
             d["FLAG"], d["FLAG_ROW"], row_ok, d[weight_column], d["UVW"],
-            p["freq"], p["grid_index"], p["grid_ok"], edges, max_amplitude, kernel)
+            p["freq"], p["grid_index"], p["grid_ok"], edges, max_amplitude, kernel,
+            row_gain=gain)
         p["left"] -= 1
         if p["left"] == 0:                       # this data descriptor is complete
             entry = p["entry"]
-            nu_obs = ((line.rest_freq_hz if line is not None
-                       else float(np.median(p["freq"]))) / (1.0 + entry.z))
-            pb_gain, pb_offset, pb_dish = primary_beam_of_entry(entry, nu_obs)
+            pb_gain, pb_offset, pb_dish, _ = p["pb"]
             for tag in stored:
                 stored[tag].setdefault("primary_beam", {})[dd] = pb_gain
             if np.isfinite(pb_offset):
@@ -532,4 +580,5 @@ def _compress(stack, ms_path, entries, line, binning, out_line, out_continuum,
 
 __all__ = ["compress_visibilities", "SufficientStatistics",
            "accumulate_annuli", "accumulate_chunk", "build_global_grid",
+           "row_beam_ratio", "stack_dish_diameters",
            "data_descriptor_frequencies", "FORMAT_VERSION"]

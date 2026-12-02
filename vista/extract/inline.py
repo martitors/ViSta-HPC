@@ -41,7 +41,7 @@ from .contsub import (_kernel as _contsub_kernel, fit_plan, fit_rows,
 from .sources import read_input_list
 from .statistics import (FORMAT_VERSION, N_ACC, _checkpoint,
                          _kernel as _stats_kernel, accumulate_chunk,
-                         build_global_grid, primary_beam_of_entry)
+                         build_global_grid, primary_beam_of_entry, row_beam_ratio)
 
 
 class InlineExtraction:
@@ -73,7 +73,8 @@ class InlineExtraction:
                  line: Optional[Lines], continuum: Optional[ContinuumConfig] = None,
                  stats_line: Optional[str] = None, stats_continuum: Optional[str] = None,
                  binning: Optional[BinningConfig] = None,
-                 max_amplitude: Optional[float] = None, verbose=True):
+                 max_amplitude: Optional[float] = None, verbose=True,
+                 dish_diameters: Optional[np.ndarray] = None):
         if line is None:
             raise ValueError("the continuum subtraction and the statistics during the "
                              "stacking need line=Lines(...)")
@@ -85,6 +86,10 @@ class InlineExtraction:
             raise ValueError("stats_continuum needs stats_line too")
         self.line, self.continuum = line, continuum
         self.output, self.verbose = output, verbose
+        # DISH_DIAMETER of the ANTENNA table of the stack (rest frame), for the
+        # primary beam of every baseline
+        self.dishes = (None if dish_diameters is None
+                       else np.asarray(dish_diameters, dtype=np.float64))
         self.freqs = [np.asarray(f, dtype=np.float64) for f in freqs]
         self.n = len(self.freqs)
         self.t = 0.0                                     # seconds spent here
@@ -161,6 +166,11 @@ class InlineExtraction:
                 st["grid_ok"] = (gi >= 0) & (gi < len(self.grid))
                 st["acc"] = {tag: np.zeros((len(self.grid) * self.n_bins, N_ACC))
                              for tag in self.outputs}
+                entry = self.entries[index] if index < len(self.entries) else None
+                st["pb"] = None
+                if entry is not None:
+                    nu_obs = self.line.rest_freq_hz / (1.0 + entry.z)
+                    st["pb"] = primary_beam_of_entry(entry, nu_obs) + (nu_obs,)
             self._entries[index] = st
         return st
 
@@ -225,12 +235,16 @@ class InlineExtraction:
         if flag_row is None:
             flag_row = np.zeros(n, dtype=bool)
         acc = st["acc"]
+        gain = None
+        if st["pb"] is not None:
+            gain = row_beam_ratio(st["pb"], self.entries[index].z, self.dishes,
+                                  cols["ANTENNA1"], cols["ANTENNA2"])
         st["rejected"] += accumulate_chunk(
             acc["line"], acc.get("continuum"), cols[self.line_column],
             cols[self.cont_column] if self.cont_column else None,
             cols["FLAG"], flag_row, row_ok, cols["WEIGHT"], cols["UVW"],
             self.freqs[index], st["grid_index"], st["grid_ok"], self.edges,
-            self.max_amplitude, self.k_stats)
+            self.max_amplitude, self.k_stats, row_gain=gain)
         self.t_stats += time.perf_counter() - t0
 
     def _finish_stats(self, index, st):
@@ -240,8 +254,7 @@ class InlineExtraction:
         if entry is None:                 # an unusable line of the list: left empty
             st["acc"] = None
             return
-        nu_obs = self.line.rest_freq_hz / (1.0 + entry.z)
-        pb_gain, pb_offset, pb_dish = primary_beam_of_entry(entry, nu_obs)
+        pb_gain, pb_offset, pb_dish, _ = st["pb"]
         if not np.isfinite(pb_offset):
             _warn(f"statistics: cannot read {entry.ms} (dd {index}), primary beam "
                   f"not corrected (A=1)")
